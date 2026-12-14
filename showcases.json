@@ -1,0 +1,14 @@
+{
+  "showcases": [
+    {
+      "slug": "ashy",
+      "title": "Ashy",
+      "description": "Generic Next.js 16 + Tailwind CSS v4 + Base UI admin panel kit & template",
+      "repo": "noblephox/ashy",
+      "ref": "main",
+      "mount": "/ashy",
+      "demoMount": "/ashy/demo",
+      "adapter": "showcases/ashy/build.mjs"
+    }
+  ]
+}
