@@ -136,6 +136,10 @@ export async function orNotFound<T>(promise: Promise<T>): Promise<T> {
     "lib/operator.ts",
     `import { DEFAULT_OPERATOR_NAME } from "@/lib/ashy-meta"
 
+export async function getOperator(): Promise<string | null> {
+  return null
+}
+
 export async function getOperatorName(): Promise<string> {
   return DEFAULT_OPERATOR_NAME
 }
@@ -180,6 +184,12 @@ export default nextConfig
     `logo: "/logo.svg",`,
     `logo: ${JSON.stringify(`${mount}/logo.svg`)},`
   )
+  replaceExact(
+    stageDir,
+    "app/demo/_lib/demo-auth.ts",
+    `export const DEMO_OPERATOR_AVATAR = "/demo-avatar.jpg"`,
+    `export const DEMO_OPERATOR_AVATAR = ${JSON.stringify(`${mount}/demo-avatar.jpg`)}`
+  )
 
   // 3. docs-index.json -> static route handler
   replaceExact(
@@ -198,18 +208,44 @@ export default nextConfig
   )
 
   // 5. Root layout (`app/layout.tsx`) -> remove `cookies()` / `headers()` and
-  // restore saved theme/gray cookies pre-paint in the browser.
+  // restore saved mode/theme/gray/contrast cookies pre-paint in the browser.
   const THEME_RESTORE_SCRIPT =
-    "(function(){try{var c=document.cookie;var t=c.match(/(?:^|;\\s*)ashy_theme=([^;]+)/);if(t&&t[1])document.documentElement.dataset.theme=decodeURIComponent(t[1]);var g=c.match(/(?:^|;\\s*)ashy_gray=([^;]+)/);if(g&&g[1])document.documentElement.dataset.gray=decodeURIComponent(g[1])}catch(e){}})()"
+    "(function(){try{var c=document.cookie;var m=c.match(/(?:^|;\\s*)ashy_mode=([^;]+)/);if(m&&(m[1]==='light'||m[1]==='dark')){document.documentElement.dataset.mode=m[1];document.documentElement.classList.remove('light','dark');document.documentElement.classList.add(m[1])}var t=c.match(/(?:^|;\\s*)ashy_theme=([^;]+)/);if(t&&t[1])document.documentElement.dataset.theme=decodeURIComponent(t[1]);var g=c.match(/(?:^|;\\s*)ashy_gray=([^;]+)/);if(g&&g[1])document.documentElement.dataset.gray=decodeURIComponent(g[1]);var k=c.match(/(?:^|;\\s*)ashy_contrast=([^;]+)/);if(k&&k[1])document.documentElement.dataset.contrast=decodeURIComponent(k[1])}catch(e){}})()"
 
   let rootLayout = read(stageDir, "app/layout.tsx")
   rootLayout = rootLayout
     .replace('import { cookies, headers } from "next/headers"\n', "")
     .replace(
+      /export async function generateViewport\(\): Promise<Viewport> \{[\s\S]*?\n\}\n/,
+      `export function generateViewport(): Viewport {
+  const gray = resolveDefaultGray(ashyMeta)
+  const contrast = resolveDefaultContrast(ashyMeta)
+  const defaultMode = resolveDefaultMode(ashyMeta)
+  return {
+    themeColor: [
+      {
+        media: "(prefers-color-scheme: dark)",
+        color: pageBgOf("dark", contrast, gray),
+      },
+      {
+        media: "(prefers-color-scheme: light)",
+        color: pageBgOf(defaultMode, contrast, gray),
+      },
+      {
+        color: pageBgOf(defaultMode, contrast, gray),
+      },
+    ],
+  }
+}
+`
+    )
+    .replace(
       /\/\/ Per-request CSP nonce[\s\S]*?const initialPageSizes = parsePageSizePrefsCookie\([\s\S]*?\)\n/,
       `const nonce = undefined
+  const initialMode = resolveDefaultMode(ashyMeta)
   const initialTheme = resolveDefaultTheme(ashyMeta)
   const initialGray = resolveDefaultGray(ashyMeta)
+  const initialContrast = resolveDefaultContrast(ashyMeta)
   const initialColumns = {}
   const initialPageSizes = {}
 `
@@ -241,15 +277,13 @@ export default nextConfig
     .replace("{children}", "<Suspense fallback={null}>{children}</Suspense>")
   write(stageDir, "app/(docs)/layout.tsx", docsLayout)
 
-  // 7. Demo layout -> remove `cookies()`, wrap Suspense
+  // 7. Demo layout -> remove `cookies()` & `redirect()`, wrap Suspense
   let demoLayout = read(stageDir, "app/demo/(ashy)/layout.tsx")
   demoLayout = demoLayout
+    .replace('import { cookies } from "next/headers"\n', "")
+    .replace('import { redirect } from "next/navigation"\n', "")
     .replace(
-      'import { cookies } from "next/headers"',
-      'import { Suspense } from "react"'
-    )
-    .replace(
-      /const cookieStore = await cookies\(\)\s*const sidebarState = cookieStore\.get\("sidebar_state"\)\?\.value\s*const defaultOpen = sidebarState === undefined \? true : sidebarState === "true"/,
+      /const cookieStore = await cookies\(\)[\s\S]*?const defaultOpen = sidebarState === undefined \? true : sidebarState === "true"/,
       "const defaultOpen = true"
     )
     .replace("{children}", "<Suspense fallback={null}>{children}</Suspense>")
@@ -261,9 +295,10 @@ export default nextConfig
     "app/demo/(ashy)/_components/skeleton-rows.ts",
     `export async function skeletonRows(
   _tableKey: string,
-  fallback: number
+  fallback: number,
+  cap?: number
 ): Promise<number> {
-  return fallback
+  return cap !== undefined ? Math.min(fallback, cap) : fallback
 }
 `
   )
@@ -542,6 +577,7 @@ export default async function DemoRulesPage() {
   // Remove server-only routes/middleware and test suites incompatible with `output: "export"`
   const serverOnlyPaths = [
     "app/api",
+    "app/login",
     "app/mock-backend",
     "app/healthz",
     "app/studio",
