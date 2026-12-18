@@ -200,12 +200,19 @@ export default nextConfig
   )
 
   // 4. Preserve basePath in history.replaceState (`hooks/use-search-state.ts`)
-  replaceExact(
-    stageDir,
-    "hooks/use-search-state.ts",
-    `\`\${qs ? \`\${pathname}?\${qs}\` : pathname}\${hash}\``,
-    `\`\${qs ? \`\${window.location.pathname}?\${qs}\` : window.location.pathname}\${hash}\``
-  )
+  // Older Ashy snapshots passed `usePathname()` directly; newer Ashy already uses `window.location.pathname`.
+  const searchStateSrc = read(stageDir, "hooks/use-search-state.ts")
+  const legacySearchTarget = `\`\${qs ? \`\${pathname}?\${qs}\` : pathname}\${hash}\``
+  if (searchStateSrc.includes(legacySearchTarget)) {
+    write(
+      stageDir,
+      "hooks/use-search-state.ts",
+      searchStateSrc.replace(
+        legacySearchTarget,
+        `\`\${qs ? \`\${window.location.pathname}?\${qs}\` : window.location.pathname}\${hash}\``
+      )
+    )
+  }
 
   // 5. Root layout (`app/layout.tsx`) -> remove `cookies()` / `headers()` and
   // restore saved mode/theme/gray/contrast cookies pre-paint in the browser.
