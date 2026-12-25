@@ -95,7 +95,11 @@ function stageSource(entry, stageDir) {
         // APFS clonefile: instant copy-on-write without symlink issues for Turbopack
         run("cp", ["-cR", siblingModules, join(stageDir, "node_modules")], stageDir)
       } else {
-        cpSync(siblingModules, join(stageDir, "node_modules"), { recursive: true })
+        // Links as they are: rewritten to absolute ones, `next` would run from the sibling.
+        cpSync(siblingModules, join(stageDir, "node_modules"), {
+          recursive: true,
+          verbatimSymlinks: true,
+        })
       }
     } else {
       run("npm", ["ci"], stageDir)

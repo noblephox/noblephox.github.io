@@ -34,27 +34,32 @@ function replaceExact(dir, rel, target, replacement) {
   write(dir, rel, src.replace(target, replacement))
 }
 
+/** `src` with `target` replaced; an Ashy that no longer has it stops the build. */
+function swap(src, rel, target, replacement) {
+  const found =
+    typeof target === "string" ? src.includes(target) : src.search(target) >= 0
+  if (!found) {
+    throw new Error(`[ashy-adapter] Expected snippet not found in ${rel}:\n${target}`)
+  }
+  return src.replace(target, replacement)
+}
+
 function buildStaticMock(stageDir) {
-  let routeSrc = read(stageDir, "app/mock-backend/[...path]/route.ts")
+  const rel = "app/mock-backend/[...path]/route.ts"
+  let routeSrc = read(stageDir, rel)
 
   // Replace Next.js server types with standard Web Fetch API Request/Response
   // so the exact same mock router runs in both Node SSG and the browser.
-  routeSrc = routeSrc
-    .replace(
-      'import { NextResponse, type NextRequest } from "next/server"',
-      ""
-    )
-    .replace(/\bNextRequest\b/g, "Request")
-    .replace(/\bNextResponse\.json\(/g, "Response.json(")
-    .replace(
+  for (const [target, replacement] of [
+    ['import { NextResponse, type NextRequest } from "next/server"', ""],
+    [/\bNextRequest\b/g, "Request"],
+    [/\bNextResponse\.json\(/g, "Response.json("],
+    [
       /const ENABLED =\s*process\.env\.NODE_ENV !== "production" \|\| process\.env\.SHOWCASE_MOCK === "1"/,
-      "const ENABLED = true"
-    )
-    .replace(
-      /request\.nextUrl\.searchParams/g,
-      "new URL(request.url).searchParams"
-    )
-    .replace(
+      "const ENABLED = true",
+    ],
+    [/request\.nextUrl\.searchParams/g, "new URL(request.url).searchParams"],
+    [
       /export const GET = handle[\s\S]*$/,
       `
 export async function staticMockFetch(
@@ -71,8 +76,10 @@ export async function staticMockFetch(
   })
   return handle(req, { params: Promise.resolve({ path: segments }) })
 }
-`
-    )
+`,
+    ],
+  ])
+    routeSrc = swap(routeSrc, rel, target, replacement)
 
   write(stageDir, "lib/static-mock.ts", routeSrc)
 }
@@ -102,39 +109,39 @@ function patchApiClients(stageDir) {
   )
 
   // 2. Server-side fleet client (`lib/server-api.ts`) -> resolve in-process at SSG build time
-  const serverApi = `import { ApiError } from "@/lib/api"
-import { staticMockFetch } from "@/lib/static-mock"
-import { notFound } from "next/navigation"
-
-export async function backend<T>(
+  // (the rest of the module, `orNull` and `orNotFound`, stays as it is)
+  let serverApi = read(stageDir, "lib/server-api.ts")
+  serverApi = swap(
+    serverApi,
+    "lib/server-api.ts",
+    /export async function backend<T>\([\s\S]*?\n\}\n/,
+    `export async function backend<T>(
   path: string,
-  init: RequestInit = {}
+  options?: ServerRequestOptions
 ): Promise<T> {
-  const response = await staticMockFetch(path, init)
+  const response = await staticMockFetch(path, options)
   if (!response.ok) {
-    const text = await response.text().catch(() => "")
-    throw new ApiError(response.status, text || response.statusText)
+    const { message, detail } = await parseErrorResponse(response)
+    throw new ApiError(response.status, message, detail)
   }
   if (response.status === 204) return undefined as T
   return (await response.json()) as T
 }
-
-export async function orNotFound<T>(promise: Promise<T>): Promise<T> {
-  try {
-    return await promise
-  } catch (caught) {
-    if (caught instanceof ApiError && caught.status === 404) notFound()
-    throw caught
-  }
-}
 `
-  write(stageDir, "lib/server-api.ts", serverApi)
+  )
+  write(
+    stageDir,
+    "lib/server-api.ts",
+    `import { staticMockFetch } from "@/lib/static-mock"\n${serverApi}`
+  )
 
   // 3. Operator name (no `next/headers` in static export)
   write(
     stageDir,
     "lib/operator.ts",
-    `import { DEFAULT_OPERATOR_NAME } from "@/lib/ashy-meta"
+    `import { DEFAULT_OPERATOR_NAME, ashyMeta } from "@/lib/ashy-meta"
+
+export const OPERATOR_HEADER = ashyMeta.operatorHeader.toLowerCase()
 
 export async function getOperator(): Promise<string | null> {
   return null
@@ -159,11 +166,18 @@ const nextConfig: NextConfig = {
   basePath: ${JSON.stringify(mount)},
   trailingSlash: true,
   images: { unoptimized: true },
+  // As in Ashy's own config: tells the shell that a page is being opened.
+  instrumentationClientInject: ["./lib/page-opening.ts"],
   turbopack: {
     root: ${JSON.stringify(stageDir)},
   },
   experimental: {
-    optimizePackageImports: ["lucide-react", "recharts"],
+    optimizePackageImports: [
+      "recharts",
+      "@base-ui/react",
+      "@tanstack/react-table",
+      "lucide-react",
+    ],
   },
 }
 
@@ -199,31 +213,21 @@ export default nextConfig
     `export const dynamic = "force-static"\n\nexport async function GET()`
   )
 
-  // 4. Preserve basePath in history.replaceState (`hooks/use-search-state.ts`)
-  // Older Ashy snapshots passed `usePathname()` directly; newer Ashy already uses `window.location.pathname`.
-  const searchStateSrc = read(stageDir, "hooks/use-search-state.ts")
-  const legacySearchTarget = `\`\${qs ? \`\${pathname}?\${qs}\` : pathname}\${hash}\``
-  if (searchStateSrc.includes(legacySearchTarget)) {
-    write(
-      stageDir,
-      "hooks/use-search-state.ts",
-      searchStateSrc.replace(
-        legacySearchTarget,
-        `\`\${qs ? \`\${window.location.pathname}?\${qs}\` : window.location.pathname}\${hash}\``
-      )
-    )
-  }
-
-  // 5. Root layout (`app/layout.tsx`) -> remove `cookies()` / `headers()` and
+  // 4. Root layout (`app/layout.tsx`) -> remove `cookies()` / `headers()` and
   // restore saved mode/theme/gray/contrast cookies pre-paint in the browser.
   const THEME_RESTORE_SCRIPT =
     "(function(){try{var c=document.cookie;var m=c.match(/(?:^|;\\s*)ashy_mode=([^;]+)/);if(m&&(m[1]==='light'||m[1]==='dark')){document.documentElement.dataset.mode=m[1];document.documentElement.classList.remove('light','dark');document.documentElement.classList.add(m[1])}var t=c.match(/(?:^|;\\s*)ashy_theme=([^;]+)/);if(t&&t[1])document.documentElement.dataset.theme=decodeURIComponent(t[1]);var g=c.match(/(?:^|;\\s*)ashy_gray=([^;]+)/);if(g&&g[1])document.documentElement.dataset.gray=decodeURIComponent(g[1]);var k=c.match(/(?:^|;\\s*)ashy_contrast=([^;]+)/);if(k&&k[1])document.documentElement.dataset.contrast=decodeURIComponent(k[1])}catch(e){}})()"
 
   let rootLayout = read(stageDir, "app/layout.tsx")
-  rootLayout = rootLayout
-    .replace('import { cookies, headers } from "next/headers"\n', "")
-    .replace(
-      /export async function generateViewport\(\): Promise<Viewport> \{[\s\S]*?\n\}\n/,
+  rootLayout = swap(
+    rootLayout,
+    "app/layout.tsx",
+    'import { cookies, headers } from "next/headers"\n', ""
+  )
+  rootLayout = swap(
+    rootLayout,
+    "app/layout.tsx",
+    /export async function generateViewport\(\): Promise<Viewport> \{[\s\S]*?\n\}\n/,
       `export function generateViewport(): Viewport {
   const gray = resolveDefaultGray(ashyMeta)
   const contrast = resolveDefaultContrast(ashyMeta)
@@ -245,9 +249,11 @@ export default nextConfig
   }
 }
 `
-    )
-    .replace(
-      /\/\/ Per-request CSP nonce[\s\S]*?const initialPageSizes = parsePageSizePrefsCookie\([\s\S]*?\)\n/,
+  )
+  rootLayout = swap(
+    rootLayout,
+    "app/layout.tsx",
+    /\/\/ Per-request CSP nonce[\s\S]*?const initialPageSizes = parsePageSizePrefsCookie\([\s\S]*?\)\n/,
       `const nonce = undefined
   const initialMode = resolveDefaultMode(ashyMeta)
   const initialTheme = resolveDefaultTheme(ashyMeta)
@@ -256,56 +262,88 @@ export default nextConfig
   const initialColumns = {}
   const initialPageSizes = {}
 `
-    )
-    .replace(
-      "<script\n          nonce={nonce}\n          dangerouslySetInnerHTML={{ __html: SIDEBAR_AUTO_FOLD_SCRIPT }}",
-      `<script dangerouslySetInnerHTML={{ __html: ${JSON.stringify(THEME_RESTORE_SCRIPT)} }} />
-        <script
-          nonce={nonce}
-          dangerouslySetInnerHTML={{ __html: SIDEBAR_AUTO_FOLD_SCRIPT }}`
-    )
+  )
+  rootLayout = swap(
+    rootLayout,
+    "app/layout.tsx",
+    "<head>",
+    `<head>
+        <script dangerouslySetInnerHTML={{ __html: ${JSON.stringify(THEME_RESTORE_SCRIPT)} }} />`
+  )
   write(stageDir, "app/layout.tsx", rootLayout)
 
-  // 6. Docs layout -> remove `cookies()`, prefix `paletteIndexUrl`, wrap Suspense
+  // No server reads the theme cookies here: the provider takes them over at once.
+  replaceExact(
+    stageDir,
+    "components/theme-provider.tsx",
+    "if (shareThemeCookies(cookieScope)) syncFromCookies()",
+    "shareThemeCookies(cookieScope)\n    syncFromCookies()"
+  )
+
+  // 5. Docs layout -> remove `cookies()`, prefix `paletteIndexUrl`, wrap Suspense
   let docsLayout = read(stageDir, "app/(docs)/layout.tsx")
-  docsLayout = docsLayout
-    .replace(
-      'import { cookies } from "next/headers"',
+  docsLayout = swap(
+    docsLayout,
+    "app/(docs)/layout.tsx",
+    'import { cookies } from "next/headers"',
       'import { Suspense } from "react"'
-    )
-    .replace(
-      /const cookieStore = await cookies\(\)\s*const sidebarState = cookieStore\.get\("sidebar_state"\)\?\.value\s*const defaultOpen = sidebarState === undefined \? true : sidebarState === "true"/,
+  )
+  docsLayout = swap(
+    docsLayout,
+    "app/(docs)/layout.tsx",
+    /const cookieStore = await cookies\(\)\s*const sidebarState = cookieStore\.get\("sidebar_state"\)\?\.value\s*const defaultOpen =\s*sidebarState === undefined \? true : sidebarState === "true"/,
       "const defaultOpen = true"
-    )
-    .replace(
-      'paletteIndexUrl="/docs-index.json"',
+  )
+  docsLayout = swap(
+    docsLayout,
+    "app/(docs)/layout.tsx",
+    'paletteIndexUrl="/docs-index.json"',
       `paletteIndexUrl=${JSON.stringify(`${mount}/docs-index.json`)}`
-    )
-    .replace("{children}", "<Suspense fallback={null}>{children}</Suspense>")
+  )
+  docsLayout = swap(
+    docsLayout,
+    "app/(docs)/layout.tsx",
+    "{children}", "<Suspense fallback={null}>{children}</Suspense>"
+  )
   write(stageDir, "app/(docs)/layout.tsx", docsLayout)
 
-  // 7. Demo layout -> remove `cookies()` & `redirect()`, wrap Suspense
+  // 6. Demo layout -> remove `cookies()` & `redirect()`, wrap Suspense
   let demoLayout = read(stageDir, "app/demo/(ashy)/layout.tsx")
-  demoLayout = demoLayout
-    .replace('import { cookies } from "next/headers"\n', "")
-    .replace('import { redirect } from "next/navigation"\n', "")
-    .replace(
-      /const cookieStore = await cookies\(\)[\s\S]*?const defaultOpen = sidebarState === undefined \? true : sidebarState === "true"/,
+  demoLayout = swap(
+    demoLayout,
+    "app/demo/(ashy)/layout.tsx",
+    'import { cookies } from "next/headers"\n', ""
+  )
+  demoLayout = swap(
+    demoLayout,
+    "app/demo/(ashy)/layout.tsx",
+    'import { redirect } from "next/navigation"\n', ""
+  )
+  demoLayout = swap(
+    demoLayout,
+    "app/demo/(ashy)/layout.tsx",
+    /const cookieStore = await cookies\(\)[\s\S]*?const defaultOpen =\s*sidebarState === undefined \? true : sidebarState === "true"/,
       "const defaultOpen = true"
-    )
-    .replace("{children}", "<Suspense fallback={null}>{children}</Suspense>")
+  )
+  demoLayout = swap(
+    demoLayout,
+    "app/demo/(ashy)/layout.tsx",
+    "{children}", "<Suspense fallback={null}>{children}</Suspense>"
+  )
   write(stageDir, "app/demo/(ashy)/layout.tsx", demoLayout)
 
-  // 8. skeleton-rows.ts -> no `cookies()`
+  // 7. skeleton-rows.ts -> no `cookies()`
   write(
     stageDir,
     "app/demo/(ashy)/_components/skeleton-rows.ts",
-    `export async function skeletonRows(
+    `import { DEFAULT_PAGE_SIZE } from "@/lib/page-size-prefs"
+
+export async function skeletonRows(
   _tableKey: string,
-  fallback: number,
-  cap?: number
+  fallback: number = DEFAULT_PAGE_SIZE,
+  maxRows: number = DEFAULT_PAGE_SIZE
 ): Promise<number> {
-  return cap !== undefined ? Math.min(fallback, cap) : fallback
+  return Math.min(fallback, maxRows)
 }
 `
   )
@@ -322,31 +360,8 @@ function patchDemoPages(stageDir) {
   ]
   for (const rel of forceDynamicPages) {
     const src = read(stageDir, rel)
-    write(stageDir, rel, src.replace(/export const dynamic = "force-dynamic"\n*/g, ""))
+    write(stageDir, rel, swap(src, rel, /export const dynamic = "force-dynamic"\n*/, ""))
   }
-
-  // Schedules page (remove `cookies()`)
-  write(
-    stageDir,
-    "app/demo/(ashy)/schedules/page.tsx",
-    `import { Suspense } from "react"
-
-import Loading from "@/app/demo/(ashy)/schedules/loading"
-import { SchedulesScreen } from "@/app/demo/(ashy)/_components/schedules-screen"
-import { serverFleetApi } from "@/app/demo/_lib/fleet-server-api"
-
-export const metadata = { title: "Schedules" }
-
-export default async function DemoSchedulesPage() {
-  const initial = await serverFleetApi.schedules()
-  return (
-    <Suspense fallback={<Loading />}>
-      <SchedulesScreen initial={initial} initialPageSize={20} />
-    </Suspense>
-  )
-}
-`
-  )
 
   // Items list page (default initial page; client useSearchState handles all filters/sorts live)
   write(
@@ -417,7 +432,7 @@ export default async function DemoActivityPage() {
     sort: "-at",
     page: 1,
   })
-  const initialQueryKey = \`|||all|||-at|1|\${initial.pageSize}\`
+  const initialQueryKey = \`|||all||||-at|1|\${initial.pageSize}\`
   return (
     <ActivityScreen
       initial={initial}
@@ -433,35 +448,24 @@ export default async function DemoActivityPage() {
   write(
     stageDir,
     "app/demo/(ashy)/system/page.tsx",
-    `import { Suspense } from "react"
-
-import Loading from "@/app/demo/(ashy)/system/loading"
-import { SystemScreen } from "@/app/demo/(ashy)/_components/system-screen"
+    `import { SystemScreen } from "@/app/demo/(ashy)/_components/system-screen"
 import { serverFleetApi } from "@/app/demo/_lib/fleet-server-api"
 
 export const metadata = { title: "System" }
 
 export default async function DemoSystemPage() {
-  const [initialEvents, initialAudit, newestEvents, reportsHub, policies] =
+  const [initialEvents, initialAudit, reportsHub, policies] =
     await Promise.all([
       serverFleetApi.systemEvents({ sort: "-at", page: 1 }),
       serverFleetApi.systemAudit({ sort: "-at", page: 1 }),
-      serverFleetApi.systemEvents({ page: 1, pageSize: 100 }),
       serverFleetApi.reportsHub(),
       serverFleetApi.policies(),
     ])
-
-  const levels = { ok: 0, info: 0, warn: 0, danger: 0 }
-  for (const event of newestEvents.items) levels[event.severity] += 1
-  const latest = [...newestEvents.items]
-    .sort((a, b) => b.at.localeCompare(a.at))
-    .slice(0, 5)
 
   const initialEventsQueryKey = \`|||-at|1|\${initialEvents.pageSize}\`
   const initialAuditQueryKey = \`||-at|1|\${initialAudit.pageSize}\`
 
   return (
-    <Suspense fallback={<Loading />}>
       <SystemScreen
         initialEvents={initialEvents}
         initialAudit={initialAudit}
@@ -469,14 +473,13 @@ export default async function DemoSystemPage() {
         initialAuditQueryKey={initialAuditQueryKey}
         eventsUrlPageSize={undefined}
         auditUrlPageSize={undefined}
-        board={{ latest, levels }}
         summary={{
+          criticalEvents: initialEvents.facets.severity.danger ?? 0,
           evaluatedStreams: reportsHub.totals.streams,
           activePolicies: policies.length,
           totalAuditEntries: initialAudit.total,
         }}
       />
-    </Suspense>
   )
 }
 `
@@ -511,10 +514,20 @@ export default async function DemoRulesPage() {
 `
   )
 
+  // A new record has no page in a static export: its form leads to the list.
+  for (const name of ["item", "group"]) {
+    replaceExact(
+      stageDir,
+      `app/demo/(ashy)/_components/${name}-form-screen.tsx`,
+      `guard.done(\`/demo/${name}s/\${saved.id}\`)`,
+      "guard.done(parent)"
+    )
+  }
+
   // Add `generateStaticParams()` to all 8 dynamic detail/edit routes
   const staticParamsAdditions = [
     [
-      "app/demo/(ashy)/items/[id]/page.tsx",
+      "app/demo/(ashy)/items/[id]/(detail)/page.tsx",
       `export async function generateStaticParams() {
   const { items } = await serverDemoApi.items({ pageSize: 200 })
   return items.map((item) => ({ id: item.id }))
@@ -528,7 +541,7 @@ export default async function DemoRulesPage() {
 }\n`,
     ],
     [
-      "app/demo/(ashy)/groups/[id]/page.tsx",
+      "app/demo/(ashy)/groups/[id]/(detail)/page.tsx",
       `export async function generateStaticParams() {
   const groups = await serverFleetApi.groups()
   return groups.map((group) => ({ id: group.id }))
