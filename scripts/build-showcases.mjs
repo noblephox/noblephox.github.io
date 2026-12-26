@@ -9,6 +9,7 @@
  * Usage:
  *   node scripts/build-showcases.mjs                    # build all showcases
  *   node scripts/build-showcases.mjs --only ashy        # build one showcase
+ *   node scripts/build-showcases.mjs --only ashy --ref v4.0.0  # that version of it
  *   SHOWCASE_REMOTE=1 node scripts/build-showcases.mjs  # force git clone
  */
 
@@ -20,6 +21,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -34,6 +36,8 @@ const OUT_ROOT = join(ROOT, "out")
 const args = process.argv.slice(2)
 const onlyIdx = args.indexOf("--only")
 const onlySlug = onlyIdx >= 0 ? args[onlyIdx + 1] : null
+const refIdx = args.indexOf("--ref")
+const onlyRef = refIdx >= 0 ? args[refIdx + 1] : null
 
 const EXCLUDED_DIRS = new Set([
   ".git",
@@ -56,23 +60,27 @@ function run(cmd, cmdArgs, cwd) {
   })
 }
 
-function findLocalSibling(repoName) {
+/** A checkout of the repository beside this one; `sub` is where its app lives. */
+function findLocalSibling(repoName, sub) {
   const candidates = [
     resolve(ROOT, "..", repoName),
     resolve(ROOT, "..", "..", repoName, "github"),
   ]
   for (const dir of candidates) {
-    if (existsSync(join(dir, "package.json"))) return dir
+    if (existsSync(join(dir, sub, "package.json"))) return join(dir, sub)
   }
   return null
 }
 
+/** Puts the entry's app (`entry.dir` of its repository, or all of it) into `stageDir`. */
 function stageSource(entry, stageDir) {
   const repoName = entry.repo.split("/").pop()
-  const siblingDir = findLocalSibling(repoName)
+  const sub = entry.dir ?? "."
+  const siblingDir = findLocalSibling(repoName, sub)
   const useLocal =
     !process.env.CI &&
     process.env.SHOWCASE_REMOTE !== "1" &&
+    !onlyRef &&
     siblingDir !== null
 
   rmSync(stageDir, { recursive: true, force: true })
@@ -107,23 +115,26 @@ function stageSource(entry, stageDir) {
     return
   }
 
+  const cloneDir = `${stageDir}-repo`
   const cloneUrl = `https://github.com/${entry.repo}.git`
   console.log(
     `[showcase:${entry.slug}] Cloning ${cloneUrl} (ref: ${entry.ref})`
   )
   run(
     "git",
-    ["clone", "--depth", "1", "--branch", entry.ref, cloneUrl, stageDir],
+    ["clone", "--depth", "1", "--branch", entry.ref, cloneUrl, cloneDir],
     ROOT
   )
+  renameSync(join(cloneDir, sub), stageDir)
   run("npm", ["ci"], stageDir)
 }
 
 async function main() {
   const config = JSON.parse(readFileSync(join(ROOT, "showcases.json"), "utf8"))
-  const entries = (config.showcases ?? []).filter(
-    (s) => !onlySlug || s.slug === onlySlug
-  )
+  if (onlyRef && !onlySlug) throw new Error("--ref needs --only <slug>")
+  const entries = (config.showcases ?? [])
+    .filter((s) => !onlySlug || s.slug === onlySlug)
+    .map((s) => (onlyRef ? { ...s, ref: onlyRef } : s))
 
   if (entries.length === 0) {
     throw new Error(

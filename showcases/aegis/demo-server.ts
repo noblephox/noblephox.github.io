@@ -1,0 +1,747 @@
+import type {
+  AegisGroupDetail,
+  AegisProject,
+  AegisUser,
+  LogPolicy,
+  LogPolicyResponse,
+  ProjectPatch,
+  SSOConfig,
+  StatusResponse,
+} from "@/lib/aegis-api"
+import {
+  DOMAIN,
+  PANEL_DOMAIN,
+  type Server,
+  type StoredGroup,
+  type StoredProject,
+  VERSION,
+  createServer,
+  fakePem,
+  fingerprint,
+  hoursAgo,
+  inDays,
+  makeCA,
+  randomHex,
+} from "@/lib/demo-data"
+
+/*
+ * The Aegis daemon for the demo: the management API (`internal/api` in Aegis), kept in the
+ * memory of this tab. Nothing is signed, hashed or sent anywhere, and a reload starts over.
+ */
+
+const ACTOR = "admin"
+const ANSWER_MS = 80
+const PORTAL_ANSWERS_MS = 6000
+
+let server: Server | null = null
+const db = () => (server ??= createServer())
+
+class Refusal extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message)
+  }
+}
+
+const now = () => new Date().toISOString()
+const nextId = (rows: { id: number }[]) => Math.max(0, ...rows.map(({ id }) => id)) + 1
+const text = (value: unknown) => String(value ?? "").trim()
+
+function record(action: string, type: string, target: string, details?: object) {
+  const { audit } = db()
+  audit.unshift({
+    id: nextId(audit),
+    timestamp: now(),
+    actor: ACTOR,
+    action,
+    target_type: type,
+    target_id: target,
+    details_json: details && JSON.stringify(details),
+  })
+}
+
+/** The fields that differ, as the daemon writes them to the audit log. */
+function changesOf<T extends object>(before: T, after: T, fields: (keyof T)[]) {
+  const changes: Record<string, unknown> = {}
+  for (const field of fields)
+    if (JSON.stringify(before[field]) !== JSON.stringify(after[field]))
+      changes[String(field)] = { from: before[field], to: after[field] }
+  return Object.keys(changes).length ? changes : null
+}
+
+const NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/
+function validName(kind: "username" | "group", raw: unknown): string {
+  const name = text(raw).toLowerCase()
+  if (kind === "username" && name === "root")
+    throw new Refusal(400, 'username "root" is reserved for root CLI')
+  if (!NAME.test(name))
+    throw new Refusal(
+      400,
+      `invalid ${kind} "${text(raw)}": use up to 63 small letters, digits, dots, dashes and underscores, and start with a letter or digit`
+    )
+  return name
+}
+const validGroups = (raw: unknown) =>
+  [...new Set(((raw as string[]) ?? []).filter(Boolean).map((g) => validName("group", g)))]
+
+/* ---------- Views ---------- */
+
+const ssoView = (sso: Server["sso"]): SSOConfig => ({ ...sso, secret: undefined }) as SSOConfig
+const ssoEnv = (sso: Server["sso"]) => [
+  `PORT=${sso.portal_port}`,
+  "AUTH_MODE=proxy",
+  `AUTH_SCOPE=${sso.cookie_domain}`,
+  `PROXY_SECRET=${sso.secret}`,
+]
+
+const userView = (user: AegisUser): AegisUser => ({
+  ...user,
+  active_sessions: db().sessions.filter(({ user_id }) => user_id === user.id).length,
+})
+
+function groupView(group: StoredGroup): AegisGroupDetail {
+  const users = db().users.filter((u) => u.groups.includes(group.name))
+  const projects = db().projects.filter((p) => p.groups.includes(group.name))
+  return {
+    ...group,
+    user_count: users.length,
+    project_count: projects.length,
+    users: users.map((u) => u.username),
+    projects: projects.map((p) => p.domain),
+  }
+}
+
+/** The main lines of what the daemon writes for Caddy (`internal/caddy/render.go`). */
+function caddyfile(p: StoredProject): string {
+  const { sso } = db()
+  const portal = p.sso_enabled && sso.enabled
+  const strip = (indent: string) =>
+    ["X-Forwarded-User", "X-Forwarded-Groups", "X-Auth-Method", "X-Proxy-Secret", "X-Aegis-*"].map(
+      (header) => `${indent}request_header -${header}`
+    )
+  const upstream = (indent: string) => [
+    `${indent}reverse_proxy ${p.upstream} {`,
+    `${indent}    header_up -Aegis-Token`,
+    `${indent}    header_up X-Proxy-Secret <project-proxy-secret>`,
+    `${indent}}`,
+  ]
+  const lines = [`# Project: ${p.name}`, `${p.domain} {`, "    import aegis_errors"]
+  lines.push("    header ?Strict-Transport-Security max-age=31536000")
+  if (p.auth_mode === "public")
+    return [...lines, ...strip("    "), "", ...upstream("    "), "}", ""].join("\n")
+
+  if (p.mtls_enabled) {
+    const optional = p.sso_enabled || p.token_enabled || p.public_paths.length > 0
+    lines.push(
+      "    tls {",
+      "        client_auth {",
+      `            mode ${optional ? "verify_if_given" : "require_and_verify"}`,
+      "            trust_pool file /var/lib/aegis/ca.pem",
+      "        }",
+      "    }",
+      ""
+    )
+  }
+  lines.push(...strip("    "), "")
+  if (portal)
+    lines.push(
+      "    handle /_auth/logout {",
+      "        reverse_proxy 127.0.0.1:18081",
+      "    }",
+      ""
+    )
+  if (p.public_paths.length > 0)
+    lines.push(
+      `    @public_paths path ${[...p.public_paths].sort().join(" ")}`,
+      "    handle @public_paths {",
+      ...upstream("        "),
+      "    }",
+      ""
+    )
+  lines.push(
+    "    handle {",
+    "        forward_auth 127.0.0.1:18081 {",
+    "            uri /internal/verify",
+    "            header_up X-Aegis-Internal-Secret <internal-secret>",
+    "            copy_headers X-Forwarded-User X-Forwarded-Groups X-Auth-Method",
+    "        }",
+    ...upstream("        "),
+    "    }",
+    "}",
+    ""
+  )
+  return lines.join("\n")
+}
+
+function projectView({ secret, ...project }: StoredProject, reveal = false): AegisProject {
+  return {
+    ...project,
+    caddyfile_preview: caddyfile({ secret, ...project }),
+    env: [
+      `AUTH_MODE=${project.auth_mode === "public" ? "public" : "headers"}`,
+      `PROXY_SECRET=${reveal ? secret : `<hidden: aegis project env ${project.domain}>`}`,
+    ],
+    loopback_warning: !/^(https?:\/\/)?(127\.|localhost|\[::1\])/.test(project.upstream),
+  }
+}
+
+function statusView(): StatusResponse {
+  const { ca, sso, users, groups, projects, sessions, external } = db()
+  const panel = projects.find((p) => p.domain === PANEL_DOMAIN)
+  return {
+    version: VERSION,
+    domain: DOMAIN,
+    actor: ACTOR,
+    caddy_reachable: true,
+    caddy_sync: { state: "in_step" },
+    panel_domain: panel?.domain ?? "",
+    panel_auth_mode: panel?.auth_mode ?? "",
+    panel_group: panel?.groups.join(",") ?? "",
+    sso: ssoView(sso),
+    ca_keys: ca,
+    counts: {
+      users: users.length,
+      groups: groups.length,
+      sudo_users: users.filter((u) => u.enabled && u.groups.includes("sudo")).length,
+      active_certs: users.filter((u) => u.mtls).length,
+      active_tokens: users.filter((u) => u.token).length,
+      active_sso_users: users.filter((u) => u.sso).length,
+      active_sessions: sessions.length,
+      projects: projects.length,
+      protected_projects: projects.filter((p) => p.auth_mode === "protected").length,
+      public_projects: projects.filter((p) => p.auth_mode === "public").length,
+      external_sites: external.length,
+    },
+  }
+}
+
+function logsView(): LogPolicyResponse {
+  const { audit, policy } = db()
+  return {
+    policy,
+    log_dir: "/var/log/aegis",
+    audit_stats: {
+      count: audit.length,
+      bytes: JSON.stringify(audit).length,
+      oldest: audit.at(-1)?.timestamp ?? null,
+    },
+    daemon_logs: { files: 3, bytes: 3_421_184 },
+    caddy_logs: { files: 6, bytes: 18_912_768 },
+  }
+}
+
+/* ---------- Projects ---------- */
+
+const PROJECT_FIELDS: (keyof StoredProject)[] = [
+  "name",
+  "domain",
+  "upstream",
+  "enabled",
+  "auth_mode",
+  "mtls_enabled",
+  "sso_enabled",
+  "token_enabled",
+  "groups",
+  "public_paths",
+  "note",
+]
+
+const NEW_PROJECT = (): StoredProject => ({
+  id: 0,
+  name: "",
+  domain: "",
+  upstream: "",
+  enabled: true,
+  auth_mode: "protected",
+  mtls_enabled: false,
+  sso_enabled: false,
+  token_enabled: false,
+  groups: [],
+  groups_match: "any",
+  public_paths: [],
+  note: "",
+  version: 1,
+  created_at: now(),
+  updated_at: now(),
+  secret: randomHex(24),
+})
+
+function mergeProject(base: StoredProject, patch: ProjectPatch): StoredProject {
+  const next: StoredProject = {
+    ...base,
+    ...patch,
+    version: base.version,
+    groups_match: "any",
+  }
+  next.name = text(next.name)
+  next.domain = text(next.domain).toLowerCase()
+  next.upstream = text(next.upstream)
+  next.note = text(next.note)
+  next.groups = validGroups(next.groups)
+  if (!next.name) throw new Refusal(400, "name must not be empty")
+  if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(next.domain))
+    throw new Refusal(400, `invalid domain "${next.domain}"`)
+  if (!/^(https?:\/\/)?[^\s/]+:\d{1,5}$/.test(next.upstream))
+    throw new Refusal(400, `invalid upstream "${next.upstream}": use host:port`)
+  if (db().sso.state !== "off" && next.domain === db().sso.host)
+    throw new Refusal(400, `domain "${next.domain}" is reserved for the built-in SSO portal`)
+  if (next.auth_mode === "public") {
+    next.mtls_enabled = next.sso_enabled = next.token_enabled = false
+    next.groups = []
+    next.public_paths = []
+  } else if (!next.mtls_enabled && !next.sso_enabled && !next.token_enabled) {
+    throw new Refusal(
+      400,
+      "protected project must enable at least one auth method (mtls, sso, or token)"
+    )
+  } else if (next.sso_enabled && !`.${next.domain}`.endsWith(`.${DOMAIN}`)) {
+    throw new Refusal(
+      400,
+      `SSO project domain "${next.domain}" must be under server domain "${DOMAIN}"`
+    )
+  }
+  return next
+}
+
+function refuseTaken({ id, name, domain }: StoredProject) {
+  const others = db().projects.filter((p) => p.id !== id)
+  if (others.some((p) => p.name.toLowerCase() === name.toLowerCase()))
+    throw new Refusal(409, `another project is already called "${name}"; choose another name`)
+  if (others.some((p) => p.domain === domain))
+    throw new Refusal(409, `domain "${domain}" is already registered`)
+}
+
+const changedElsewhere = (kind: string) =>
+  new Refusal(409, `The ${kind} was changed somewhere else meanwhile, so nothing was saved.`)
+
+/* ---------- Requests ---------- */
+
+type Body = Record<string, unknown>
+type Request = { body: Body; query: URLSearchParams; name: string }
+
+const findUser = (name: string) => {
+  const user = db().users.find(({ username }) => username === name)
+  if (!user) throw new Refusal(404, `User ${name} not found.`)
+  return user
+}
+const findProject = (id: string) => {
+  const project = db().projects.find((p) => String(p.id) === id)
+  if (!project) throw new Refusal(404, `Project ${id} not found.`)
+  return project
+}
+const findGroup = (name: string) => {
+  const group = db().groups.find((g) => g.name === name)
+  if (!group) throw new Refusal(404, `Group ${name} not found.`)
+  return group
+}
+
+/** Groups named for a user or project exist from then on, as in the daemon. */
+function addGroups(names: string[]) {
+  for (const name of names)
+    if (!db().groups.some((g) => g.name === name))
+      db().groups.push({ name, description: "", created_at: now() })
+}
+
+function touch(user: AegisUser) {
+  user.version += 1
+  user.updated_at = now()
+}
+
+function issueCertificate({ name, body }: Request, replace: boolean) {
+  const user = findUser(name)
+  if (!replace && user.mtls)
+    throw new Refusal(
+      409,
+      "User already has an active mTLS certificate; use rotate or revoke first."
+    )
+  const ca = db().ca[0]
+  const issued = {
+    serial: randomHex(16),
+    fingerprint: fingerprint(),
+    not_before: now(),
+    not_after: inDays(Number(body.days) || 365),
+  }
+  user.mtls = { user_id: user.id, ca_id: ca.id, issued_at: now(), last_used_at: null, ...issued }
+  touch(user)
+  record(replace ? "user.mtls.rotate" : "user.mtls.issue", "user", name, {
+    serial: issued.serial,
+    not_after: issued.not_after,
+  })
+  return {
+    user: userView(user),
+    ...issued,
+    cert_pem: fakePem("CERTIFICATE", name),
+    key_pem: fakePem("PRIVATE KEY", name),
+    ca_pem: ca.cert_pem,
+    p12_base64: btoa(`Made up by the Aegis demo, not a real certificate: ${name}`),
+    p12_password: body.passwordless ? "" : randomHex(8),
+  }
+}
+
+function issueToken({ name, body }: Request, replace: boolean) {
+  const user = findUser(name)
+  if (!replace && user.token)
+    throw new Refusal(409, "User already has an active token; use rotate or revoke first.")
+  const token = text(body.custom_token) || `aeg_${randomHex(4)}_${randomHex(16)}`
+  if (token.length < 24) throw new Refusal(400, "token must have at least 24 characters")
+  const prefix = token.slice(0, 12)
+  const days = Number(body.expires_days) || 0
+  const expires_at = days ? inDays(days) : null
+  user.token = { user_id: user.id, prefix, expires_at, issued_at: now(), last_used_at: null }
+  touch(user)
+  record(replace ? "user.token.rotate" : "user.token.issue", "user", name, { prefix })
+  return { user: userView(user), token, prefix, expires_at }
+}
+
+function endSessions(user: AegisUser): number {
+  const before = db().sessions.length
+  db().sessions = db().sessions.filter(({ user_id }) => user_id !== user.id)
+  return before - db().sessions.length
+}
+
+function take(name: string, credential: "mtls" | "token" | "sso", action: string, missing: string) {
+  const user = findUser(name)
+  if (!user[credential]) throw new Refusal(404, missing)
+  user[credential] = null
+  if (credential === "sso") endSessions(user)
+  touch(user)
+  record(action, "user", name)
+}
+
+function rotateCA({ body }: Request) {
+  const state = db()
+  const mode = text(body.mode) || "grace"
+  const days = Number(body.ca_days) || 3650
+  const id = nextId(state.ca)
+  const active = state.ca.filter(({ role }) => role === "active")
+  if (mode === "grace")
+    state.ca = [makeCA(id, 0, days), ...active.map((key) => ({ ...key, role: "retiring" as const }))]
+  else if (mode === "immediate") state.ca = [makeCA(id, 0, days)]
+  else if (mode === "finish") state.ca = active
+  else throw new Refusal(400, "rotation mode must be grace, finish, or immediate")
+
+  // Certificates of a CA that is gone open nothing any more.
+  const kept = new Set(state.ca.map((key) => key.id))
+  const stopped = state.users.filter((u) => u.mtls && !kept.has(u.mtls.ca_id))
+  for (const user of stopped) {
+    user.mtls = null
+    touch(user)
+  }
+  record(`ca.rotate.${mode}`, "ca", state.ca[0].fingerprint.slice(0, 16), {
+    mode,
+    serial: state.ca[0].serial,
+    stopped_users: stopped.map((u) => u.username),
+  })
+  return { mode, ca_keys: state.ca }
+}
+
+function setSSO({ body }: Request) {
+  const { sso } = db()
+  const before = { ...sso }
+  const host = text(body.host).toLowerCase() || (sso.state === "off" ? "" : sso.host)
+  if (!host)
+    throw new Refusal(
+      409,
+      "The SSO portal is turned off, so nothing was changed. Set it up with a hostname first."
+    )
+  if (!`.${host}`.endsWith(`.${DOMAIN}`))
+    throw new Refusal(400, `SSO host "${host}" must be under server domain "${DOMAIN}"`)
+  const used = db().projects.find((p) => p.domain === host)
+  if (used) throw new Refusal(409, `host "${host}" is already used by project "${used.name}"`)
+
+  sso.host = host
+  sso.session_ttl_sec = Number(body.session_ttl_sec) || sso.session_ttl_sec
+  sso.portal_port = Number(body.portal_port) || sso.portal_port
+  if (before.state !== "active") {
+    const active = Boolean(body.activate)
+    sso.enabled = active
+    sso.state = active ? "active" : "waiting"
+    sso.reason = active ? undefined : "the portal does not answer yet"
+    // In the demo the portal is installed all by itself.
+    if (!active)
+      setTimeout(() => {
+        if (sso.state !== "waiting") return
+        Object.assign(sso, { enabled: true, state: "active", reason: undefined })
+        record("sso.active", "sso", sso.host)
+      }, PORTAL_ANSWERS_MS)
+  }
+  record(
+    before.state === "off" ? "sso.enable" : "sso.update",
+    "sso",
+    host,
+    changesOf(before, sso, ["state", "host", "portal_port", "session_ttl_sec"]) ?? {}
+  )
+  return { ...ssoView(sso), env: ssoEnv(sso) }
+}
+
+const LIMITS: [field: keyof LogPolicy, min: number, max: number][] = [
+  ["audit_ttl_days", 0, 3650],
+  ["audit_max_mb", 1, 10_240],
+  ["log_ttl_days", 1, 3650],
+  ["log_max_size_mb", 1, 1024],
+  ["log_max_total_mb", 1, 51_200],
+]
+
+const page = <T>(rows: T[], query: URLSearchParams) => rows.slice(0, Number(query.get("limit")) || 100)
+
+/** `*` stands for one part of the address: the name the request is about. */
+const ROUTES: Record<string, (request: Request) => unknown> = {
+  "GET /status": statusView,
+
+  "GET /ca": () => ({ ca_keys: db().ca }),
+  "POST /ca/rotate": rotateCA,
+
+  "GET /sso": ({ query }) => {
+    const { sso } = db()
+    const env = query.get("reveal_secret") === "1" && sso.state !== "off" ? ssoEnv(sso) : undefined
+    return { ...ssoView(sso), env }
+  },
+  "PUT /sso": setSSO,
+  "DELETE /sso": () => {
+    const { sso } = db()
+    record("sso.disable", "sso", sso.host, {
+      state: { from: sso.state, to: "off" },
+      revoked_sessions: db().sessions.length,
+    })
+    Object.assign(sso, { enabled: false, state: "off", reason: undefined })
+    db().sessions = []
+    return ssoView(sso)
+  },
+
+  "GET /projects": () => ({
+    managed: db().projects.map((p) => projectView(p)),
+    external: db().external,
+  }),
+  "POST /projects": ({ body }) => {
+    const { projects } = db()
+    const project = { ...mergeProject(NEW_PROJECT(), body), id: nextId(projects) }
+    refuseTaken(project)
+    addGroups(project.groups)
+    projects.push(project)
+    record("project.create", "project", project.domain, {
+      name: project.name,
+      upstream: project.upstream,
+      groups: project.groups,
+    })
+    return { project: projectView(project) }
+  },
+  "POST /projects/preview": ({ body }) => projectView(mergeProject(NEW_PROJECT(), body)),
+  "GET /projects/*": ({ name, query }) => ({
+    project: projectView(findProject(name), query.get("reveal_secret") === "1"),
+  }),
+  "PUT /projects/*": ({ name, body }) => {
+    const project = findProject(name)
+    const patch = body as ProjectPatch
+    if (patch.version !== undefined && patch.version !== project.version)
+      throw changedElsewhere("project")
+    const next = mergeProject(project, patch)
+    refuseTaken(next)
+    const changes = changesOf(project, next, PROJECT_FIELDS)
+    if (changes) {
+      addGroups(next.groups)
+      Object.assign(project, next, { version: project.version + 1, updated_at: now() })
+      record("project.update", "project", project.domain, changes)
+    }
+    return { project: projectView(project) }
+  },
+  "DELETE /projects/*": ({ name }) => {
+    const project = findProject(name)
+    db().projects = db().projects.filter((p) => p !== project)
+    record("project.delete", "project", project.domain, { name: project.name })
+  },
+
+  "GET /users": () => ({ users: db().users.map(userView) }),
+  "POST /users": ({ body }) => {
+    const { users } = db()
+    const username = validName("username", body.username)
+    if (users.some((u) => u.username === username))
+      throw new Refusal(409, `user "${username}" already exists`)
+    const user: AegisUser = {
+      id: nextId(users),
+      username,
+      enabled: body.enabled !== false,
+      groups: validGroups(body.groups),
+      note: text(body.note),
+      version: 1,
+      mtls: null,
+      token: null,
+      sso: null,
+      active_sessions: 0,
+      created_at: now(),
+      updated_at: now(),
+    }
+    addGroups(user.groups)
+    users.push(user)
+    record("user.create", "user", username, {
+      groups: user.groups,
+      enabled: user.enabled,
+      note: user.note,
+    })
+    return { user }
+  },
+  "GET /users/*": ({ name }) => {
+    const user = findUser(name)
+    return {
+      user: userView(user),
+      sessions: db().sessions.filter(({ user_id }) => user_id === user.id),
+    }
+  },
+  "PUT /users/*": ({ name, body }) => {
+    const user = findUser(name)
+    if (body.version !== undefined && body.version !== user.version) throw changedElsewhere("user")
+    const next = {
+      ...user,
+      groups: body.groups === undefined ? user.groups : validGroups(body.groups),
+      enabled: body.enabled === undefined ? user.enabled : Boolean(body.enabled),
+      note: body.note === undefined ? user.note : text(body.note),
+    }
+    const changes = changesOf(user, next, ["enabled", "groups", "note"])
+    if (changes) {
+      addGroups(next.groups)
+      Object.assign(user, next)
+      touch(user)
+      record("user.update", "user", name, changes)
+    }
+    return { user: userView(user) }
+  },
+  "DELETE /users/*": ({ name }) => {
+    const user = findUser(name)
+    endSessions(user)
+    db().users = db().users.filter((u) => u !== user)
+    record("user.delete", "user", name)
+  },
+
+  "POST /users/*/mtls": (request) => issueCertificate(request, false),
+  "POST /users/*/mtls/rotate": (request) => issueCertificate(request, true),
+  "DELETE /users/*/mtls": ({ name }) =>
+    take(name, "mtls", "user.mtls.revoke", "User does not have an active mTLS certificate."),
+  "POST /users/*/token": (request) => issueToken(request, false),
+  "POST /users/*/token/rotate": (request) => issueToken(request, true),
+  "DELETE /users/*/token": ({ name }) =>
+    take(name, "token", "user.token.revoke", "User does not have an active token."),
+  "PUT /users/*/sso": ({ name, body }) => {
+    const user = findUser(name)
+    if (String(body.password ?? "").length < 8)
+      throw new Refusal(400, "password must have at least 8 characters")
+    user.sso = {
+      user_id: user.id,
+      updated_at: now(),
+      last_auth_at: user.sso?.last_auth_at ?? null,
+    }
+    endSessions(user)
+    touch(user)
+    record("user.sso.set_password", "user", name)
+    return { user: userView(user) }
+  },
+  "DELETE /users/*/sso": ({ name }) =>
+    take(name, "sso", "user.sso.disable", "User does not have SSO enabled."),
+  "DELETE /users/*/sessions": ({ name }) => {
+    const revoked = endSessions(findUser(name))
+    record("user.sso.logout", "user", name, { revoked })
+    return { revoked }
+  },
+
+  "GET /groups": () => ({ groups: db().groups.map(groupView) }),
+  "POST /groups": ({ body }) => {
+    const name = validName("group", body.name)
+    if (db().groups.some((g) => g.name === name))
+      throw new Refusal(409, `group "${name}" already exists`)
+    const group = { name, description: text(body.description), created_at: now() }
+    db().groups.push(group)
+    record("group.create", "group", name, { description: group.description })
+    return { group: groupView(group) }
+  },
+  "GET /groups/*": ({ name }) => ({ group: groupView(findGroup(name)) }),
+  "PUT /groups/*": ({ name, body }) => {
+    const group = findGroup(name)
+    const description = text(body.description)
+    const changes = changesOf(group, { ...group, description }, ["description"])
+    group.description = description
+    if (changes) record("group.update", "group", name, changes)
+    return { group: groupView(group) }
+  },
+  "DELETE /groups/*": ({ name, query }) => {
+    const group = findGroup(name)
+    const { users, projects } = groupView(group)
+    const force = query.get("force") === "1"
+    if (!force && users.length + projects.length > 0)
+      throw new Refusal(
+        409,
+        `group is in use: ${users.length} users and ${projects.length} projects`
+      )
+    db().groups = db().groups.filter((g) => g !== group)
+    for (const row of [...db().users, ...db().projects])
+      row.groups = row.groups.filter((g) => g !== name)
+    record("group.delete", "group", name, { force, users, projects })
+  },
+
+  "GET /audit": ({ query }) => {
+    const actor = query.get("actor")
+    const before = Number(query.get("before")) || Infinity
+    return {
+      entries: page(
+        db().audit.filter((e) => e.id < before && (!actor || e.actor === actor)),
+        query
+      ),
+    }
+  },
+  "GET /logs/policy": logsView,
+  "PUT /logs/policy": ({ body }) => {
+    const next = { ...db().policy, ...(body as Partial<LogPolicy>) }
+    for (const [field, min, max] of LIMITS) {
+      const value = Number(next[field])
+      if (!(value >= min && value <= max))
+        throw new Refusal(400, `${field} must be between ${min} and ${max}`)
+    }
+    if (next.log_max_total_mb < next.log_max_size_mb)
+      throw new Refusal(400, "log_max_total_mb must be >= log_max_size_mb and <= 51200 MB")
+    const changes = changesOf(db().policy, next, Object.keys(next) as (keyof LogPolicy)[])
+    db().policy = next
+    if (changes) record("logs.policy.update", "logs", "policy", changes)
+    return logsView()
+  },
+  "POST /logs/prune": () => {
+    const cleared = { audit_deleted: 0, files_removed: 0 }
+    record("logs.prune", "logs", "prune", cleared)
+    return { ...logsView(), ...cleared }
+  },
+  "GET /logs/events": ({ query }) => ({ events: page(db().events, query) }),
+}
+
+/** The one answer that is a file. */
+function backup({ body }: Request): Response {
+  if (text(body.passphrase).length < 8)
+    throw new Refusal(400, "passphrase must have at least 8 characters")
+  const file = `aegis-backup-${DOMAIN}-demo.enc`
+  record("backup.create", "backup", file)
+  return new Response(`Made up by the Aegis demo at ${hoursAgo(0)}. There is nothing in it.\n`, {
+    headers: { "Content-Disposition": `attachment; filename="${file}"` },
+  })
+}
+
+export async function demoFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  await new Promise((resolve) => setTimeout(resolve, ANSWER_MS))
+  const url = new URL(path, "http://demo.invalid")
+  const method = (init.method ?? "GET").toUpperCase()
+  const [, area, name, ...rest] = url.pathname.split("/")
+  const request: Request = {
+    body: typeof init.body === "string" ? JSON.parse(init.body) : {},
+    query: url.searchParams,
+    name: decodeURIComponent(name ?? ""),
+  }
+  try {
+    if (`${method} ${url.pathname}` === "POST /backup") return backup(request)
+    const route =
+      ROUTES[`${method} ${url.pathname}`] ??
+      ROUTES[`${method} /${[area, "*", ...rest].join("/")}`]
+    if (!route) throw new Refusal(404, `Not in the demo: ${method} ${url.pathname}`)
+    const result = route(request)
+    // A copy, as over a wire: the page must not hold the server's own rows.
+    return result === undefined ? new Response(null, { status: 204 }) : Response.json(result)
+  } catch (caught) {
+    if (!(caught instanceof Refusal)) throw caught
+    return Response.json({ detail: caught.message }, { status: caught.status })
+  }
+}
