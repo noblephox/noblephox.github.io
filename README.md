@@ -2,6 +2,8 @@
 
 Static Next.js site deployed to [https://noblephox.github.io](https://noblephox.github.io) via GitHub Actions Pages, with connected project showcases mounted under subpaths (configured in `showcases.json`).
 
+The root page is a full-screen canvas animation (`src/app/pipes.tsx`) based on [pipes-rs](https://github.com/lhvy/pipes-rs) and [pipes.sh](https://github.com/pipeseroni/pipes.sh).
+
 ## Commands
 
 ```bash

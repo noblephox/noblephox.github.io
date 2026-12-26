@@ -2,23 +2,19 @@
 
 :root {
   --bg: #0b0c10;
-  --surface: #12141b;
-  --surface-hover: #171a23;
-  --border: #232735;
   --fg: #edf0f7;
   --fg-muted: #939bb0;
   --accent: #8b95ff;
+  --pipe-tone: 0.75 0.125; /* oklch lightness and chroma */
 }
 
 @media (prefers-color-scheme: light) {
   :root {
     --bg: #f8f9fc;
-    --surface: #ffffff;
-    --surface-hover: #f2f4fa;
-    --border: #e1e5ef;
     --fg: #141722;
     --fg-muted: #586077;
     --accent: #4c58d4;
+    --pipe-tone: 0.65 0.11;
   }
 }
 
