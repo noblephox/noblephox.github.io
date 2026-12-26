@@ -4,6 +4,7 @@ Static Next.js 16 site deployed to https://noblephox.github.io/ via GitHub Actio
 
 - Keep `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` identical (three real files, no symlinks).
 - No machine-specific paths in tracked files.
+- The deploy workflow publishes new releases of the connected projects without anybody looking (see *Updates* in `README.md`). After changing an adapter, run `npm run build:showcases -- --only <slug>` and `npm run smoke -- --only <slug>`.
 
 <!-- BEGIN:nextjs-agent-rules -->
 

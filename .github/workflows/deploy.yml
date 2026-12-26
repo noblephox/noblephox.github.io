@@ -1,53 +1,143 @@
 name: Deploy Next.js site to GitHub Pages
 
+# Builds the landing page and every showcase at the newest release of its project.
 on:
   push:
     branches: ["main"]
+  # Sent by the release workflow of each project in showcases.json.
+  repository_dispatch:
+    types: ["showcase-release"]
+  # In case one of those got lost: once a day, and only if there is a newer release.
+  schedule:
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
   cancel-in-progress: false
 
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+
 jobs:
-  build:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      slugs: ${{ steps.plan.outputs.slugs }}
+      outdated: ${{ steps.plan.outputs.outdated }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Look for new releases
+        id: plan
+        run: node scripts/showcase-releases.mjs plan | tee -a "$GITHUB_OUTPUT"
+
+  landing:
+    needs: plan
+    if: github.event_name != 'schedule' || needs.plan.outputs.outdated == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build static export & connected showcases
-        run: npm run build:all
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: node scripts/smoke.mjs --only landing
+      - uses: actions/upload-artifact@v4
         with:
-          path: ./out
+          name: landing
+          path: out
+          retention-days: 1
+
+  showcase:
+    name: showcase (${{ matrix.slug }})
+    needs: plan
+    if: github.event_name != 'schedule' || needs.plan.outputs.outdated == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        slug: ${{ fromJSON(needs.plan.outputs.slugs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+      - run: npm ci
+      - run: npx playwright install --with-deps --only-shell chromium
+      - name: Build and check
+        env:
+          SLUG: ${{ matrix.slug }}
+        run: node scripts/showcase-releases.mjs build "$SLUG" refs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: showcase-${{ matrix.slug }}
+          path: out
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ref-${{ matrix.slug }}
+          path: refs
+          retention-days: 1
 
   deploy:
+    needs: [landing, showcase]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the versions in showcases.json
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    needs: build
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: showcase-*
+          merge-multiple: true
+          path: out
+      # Last, so that the root and its 404 page are the landing page's.
+      - uses: actions/download-artifact@v4
+        with:
+          name: landing
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ref-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/refs
+      - run: touch out/.nojekyll
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: out
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Remember the versions that work
+        run: |
+          node scripts/showcase-releases.mjs record "$RUNNER_TEMP/refs"
+          git diff --quiet -- showcases.json && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update showcase versions" -- showcases.json
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+      - name: Is every showcase at its newest release?
+        run: node scripts/showcase-releases.mjs verify
