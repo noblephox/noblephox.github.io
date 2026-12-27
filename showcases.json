@@ -5,7 +5,7 @@
       "title": "Ashy",
       "description": "Generic Next.js 16 + Tailwind CSS v4 + Base UI admin panel kit & template",
       "repo": "noblephox/ashy",
-      "ref": "v4.0.1",
+      "ref": "v4.0.2",
       "mount": "/ashy",
       "demoMount": "/ashy/demo",
       "adapter": "showcases/ashy/build.mjs"
@@ -15,7 +15,7 @@
       "title": "Aegis",
       "description": "Certificates, single sign-on and access control for the sites behind one server's Caddy",
       "repo": "noblephox/aegis",
-      "ref": "v2.2.1",
+      "ref": "v2.2.2",
       "dir": "frontend",
       "mount": "/aegis",
       "adapter": "showcases/aegis/build.mjs"
@@ -25,7 +25,7 @@
       "title": "Vault",
       "description": "Zero-knowledge encrypted credentials and one-time codes",
       "repo": "noblephox/vault",
-      "ref": "v0.3.1",
+      "ref": "v0.3.2",
       "dir": "web",
       "mount": "/vault",
       "adapter": "showcases/vault/build.mjs"
