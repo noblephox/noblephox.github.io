@@ -15,7 +15,7 @@
       "title": "Aegis",
       "description": "Certificates, single sign-on and access control for the sites behind one server's Caddy",
       "repo": "noblephox/aegis",
-      "ref": "v2.3.0",
+      "ref": "v2.3.1",
       "dir": "frontend",
       "mount": "/aegis",
       "adapter": "showcases/aegis/build.mjs"
