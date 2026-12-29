@@ -4,6 +4,8 @@ import type {
   AegisUser,
   AuditEntry,
   CAKey,
+  DnsRecord,
+  DomainToken,
   ExternalSite,
   LogEvent,
   LogPolicy,
@@ -97,6 +99,17 @@ export const userHref = (name: string) =>
 /** More than the demo starts with, for the ones that are made in it. */
 export const PROJECT_IDS = Array.from({ length: 60 }, (_, i) => String(i + 1))
 
+/** Domains added in the demo share a page too. */
+export const ADDED_DOMAIN_PAGE = "added"
+export const DOMAIN_PAGES = [DOMAIN, "example.org", "example.net", ADDED_DOMAIN_PAGE]
+export const domainHref = (name: string) =>
+  name !== ADDED_DOMAIN_PAGE && DOMAIN_PAGES.includes(name)
+    ? `/domains/${name}`
+    : `/domains/${ADDED_DOMAIN_PAGE}?name=${encodeURIComponent(name)}`
+/** The name in an address that `domainHref` made. */
+export const domainIn = (href: string) =>
+  decodeURIComponent(href.split("?name=")[1] ?? href.slice("/domains/".length))
+
 const readers = new Set<() => void>()
 export const readAgain = () => readers.forEach((read) => read())
 export function onReadAgain(read: () => void): () => void {
@@ -113,14 +126,83 @@ export type StoredProject = Omit<
 export type StoredGroup = Pick<AegisGroup, "name" | "description" | "created_at">
 
 const PROJECTS: Partial<StoredProject>[] = [
-  { name: "aegis-panel", domain: PANEL_DOMAIN, upstream: "127.0.0.1:3100", mtls_enabled: true, sso_enabled: true, groups: ["sudo"], public_paths: ["/healthz"], note: "This panel" },
-  { name: "vault", domain: `vault.${DOMAIN}`, upstream: "127.0.0.1:3000", mtls_enabled: true, groups: ["sudo", "ops"], note: "Passwords and one-time codes" },
-  { name: "grafana", domain: `grafana.${DOMAIN}`, upstream: "127.0.0.1:3300", mtls_enabled: true, sso_enabled: true, token_enabled: true, groups: ["ops", "dev"], public_paths: ["/api/health"], note: "Metrics and alerts" },
-  { name: "billing", domain: `billing.${DOMAIN}`, upstream: "127.0.0.1:4200", mtls_enabled: true, groups: ["finance"], note: "Certificates only" },
-  { name: "wiki", domain: `wiki.${DOMAIN}`, upstream: "10.0.1.24:8080", sso_enabled: true, groups: ["ops", "dev", "design", "support"], public_paths: ["/robots.txt"], note: "Handbook, on another machine" },
-  { name: "ci", domain: `ci.${DOMAIN}`, upstream: "127.0.0.1:8120", token_enabled: true, groups: [], public_paths: ["/webhooks/*"], note: "No group may use it yet" },
-  { name: "blog", domain: `blog.${DOMAIN}`, upstream: "127.0.0.1:4321", auth_mode: "public", note: "Open to everybody" },
-  { name: "status", domain: `status.${DOMAIN}`, upstream: "127.0.0.1:4400", auth_mode: "public", enabled: false, note: "Paused" },
+  { name: "aegis-panel", domains: [PANEL_DOMAIN], upstream: "127.0.0.1:3100", mtls_enabled: true, sso_enabled: true, groups: ["sudo"], public_paths: ["/healthz"], note: "This panel" },
+  { name: "vault", domains: [`vault.${DOMAIN}`], upstream: "127.0.0.1:3000", mtls_enabled: true, groups: ["sudo", "ops"], note: "Passwords and one-time codes" },
+  { name: "grafana", domains: [`grafana.${DOMAIN}`], upstream: "127.0.0.1:3300", mtls_enabled: true, sso_enabled: true, token_enabled: true, groups: ["ops", "dev"], public_paths: ["/api/health"], note: "Metrics and alerts" },
+  { name: "billing", domains: [`billing.${DOMAIN}`], upstream: "127.0.0.1:4200", mtls_enabled: true, groups: ["finance"], note: "Certificates only" },
+  { name: "wiki", domains: [`wiki.${DOMAIN}`, "wiki.example.org"], server: "nas", upstream: "127.0.0.1:8080", sso_enabled: true, groups: ["ops", "dev", "design", "support"], public_paths: ["/robots.txt"], note: "Handbook, on the NAS" },
+  { name: "ci", domains: [`ci.${DOMAIN}`], upstream: "127.0.0.1:8120", token_enabled: true, groups: [], public_paths: ["/webhooks/*"], note: "No group may use it yet" },
+  { name: "blog", domains: [`blog.${DOMAIN}`], upstream: "127.0.0.1:4321", auth_mode: "public", note: "Open to everybody" },
+  { name: "status", domains: [`status.${DOMAIN}`], upstream: "127.0.0.1:4400", auth_mode: "public", enabled: false, note: "Paused" },
+  { name: "photos", domains: [`photos.${DOMAIN}`], server: "nas", upstream: "192.168.1.20:2342", sso_enabled: true, groups: ["design", "ops"], note: "Runs on the NAS at home" },
+  { name: "shop", domains: ["shop.example.org"], upstream: "127.0.0.1:4600", auth_mode: "public", note: "Its DNS record is still to be made" },
+]
+
+/** This server's address: one that is set aside for examples. */
+export const SERVER_IP = "203.0.113.10"
+
+export type StoredDomain = {
+  name: string
+  primary: boolean
+  dns: "manual" | "cloudflare"
+  token?: DomainToken
+  /** What Cloudflare has besides the records that Aegis makes. */
+  records: DnsRecord[]
+}
+
+const dnsRecord = (
+  name: string,
+  type: string,
+  content: string,
+  more: Partial<DnsRecord> = {}
+): DnsRecord => ({ type, name, content, proxied: false, ttl: 1, by_aegis: false, ...more })
+
+const DOMAINS = (): StoredDomain[] => [
+  {
+    name: DOMAIN,
+    primary: true,
+    dns: "cloudflare",
+    token: { state: "ok", zone: DOMAIN, expires_on: inDays(212), checked_at: hoursAgo(0.05) },
+    records: [
+      dnsRecord(DOMAIN, "A", SERVER_IP, { ttl: 300 }),
+      dnsRecord(DOMAIN, "MX", "mx1.mail.example.net", { priority: 10, ttl: 3600 }),
+      dnsRecord(DOMAIN, "MX", "mx2.mail.example.net", { priority: 20, ttl: 3600 }),
+      dnsRecord(DOMAIN, "TXT", "v=spf1 include:_spf.mail.example.net -all"),
+      dnsRecord(`_dmarc.${DOMAIN}`, "TXT", `v=DMARC1; p=quarantine; rua=mailto:postmaster@${DOMAIN}`),
+      dnsRecord(`mail._domainkey.${DOMAIN}`, "TXT", "v=DKIM1; k=rsa; p=made-up-by-the-demo"),
+      dnsRecord(`www.${DOMAIN}`, "CNAME", DOMAIN, { proxied: true, comment: "Marketing site" }),
+      dnsRecord(`docs.${DOMAIN}`, "A", SERVER_IP, { ttl: 300, comment: "In the server's own Caddyfile" }),
+    ],
+  },
+  { name: "example.org", primary: false, dns: "manual", records: [] },
+  {
+    name: "example.net",
+    primary: false,
+    dns: "cloudflare",
+    token: {
+      state: "readonly",
+      detail: "The token can only read the records. Aegis needs the permission Zone / DNS / Edit.",
+      zone: "example.net",
+      checked_at: hoursAgo(0.05),
+    },
+    records: [dnsRecord("example.net", "TXT", "v=spf1 -all")],
+  },
+]
+
+/** Names whose owner has not made the record yet. */
+const MISSING_NAMES = ["shop.example.org"]
+
+export type StoredServer = {
+  name: string
+  state: "connected" | "offline" | "waiting" | "expired"
+  version: string
+  last_seen?: string
+  join_expires?: string
+}
+
+const SERVERS = (): StoredServer[] => [
+  { name: "nas", state: "connected", version: VERSION, last_seen: hoursAgo(0) },
+  { name: "office", state: "waiting", version: "", join_expires: hoursAgo(-0.7) },
 ]
 
 const GROUPS: [name: string, description: string][] = [
@@ -134,17 +216,21 @@ const GROUPS: [name: string, description: string][] = [
 
 const change = (from: unknown, to: unknown) => ({ from, to })
 const AUDIT: [hours: number, actor: string, action: string, type: string, target: string, details?: object][] = [
-  [2, "admin", "project.update", "project", `status.${DOMAIN}`, { enabled: change(true, false) }],
+  [2, "admin", "project.update", "project", "status", { enabled: change(true, false) }],
   [5, "mira", "user.token.rotate", "user", "bob", { prefix: "aeg_9f2a41c7" }],
   [9, "admin", "user.create", "user", "ivan", { groups: [], enabled: true, note: "Starts on Monday, no team yet" }],
+  [20, "admin", "server.add", "server", "office"],
+  [22, "admin", "domain.add", "domain", "example.org", { dns: "manual" }],
   [26, "mira", "user.update", "user", "erin", { groups: change(["design"], ["design", "dev"]) }],
-  [31, "admin", "project.create", "project", `ci.${DOMAIN}`, { name: "ci", auth: "token" }],
+  [31, "admin", "project.create", "project", "ci", { name: "ci", domains: [`ci.${DOMAIN}`], auth: "token" }],
   [52, "mira", "logs.policy.update", "logs", "policy", { audit_ttl_days: change(30, 90) }],
   [75, "admin", "user.sso.set_password", "user", "grace"],
   [98, "admin", "sso.update", "sso", `auth.${DOMAIN}`, { session_ttl_sec: change(86_400, 604_800) }],
+  [110, "Aegis", "server.join", "server", "nas"],
+  [111, "admin", "server.add", "server", "nas"],
   [120, "root", "backup.create", "backup", `aegis-backup-${DOMAIN}.enc`],
   [900, "mira", "user.update", "user", "dave", { enabled: change(true, false) }],
-  [2800, "root", "frontend.add", "project", PANEL_DOMAIN, { group: "sudo" }],
+  [2800, "root", "frontend.add", "project", "aegis-panel", { group: "sudo" }],
 ]
 
 const EVENTS: [minutes: number, LogEvent["level"], component: string, event: string, rest: Partial<LogEvent>][] = [
@@ -154,7 +240,7 @@ const EVENTS: [minutes: number, LogEvent["level"], component: string, event: str
   [48, "info", "sso", "login.success", { actor: "erin", host: `auth.${DOMAIN}`, method: "sso", ip: "198.51.100.64" }],
   [95, "error", "auth", "verify.deny", { actor: "dave", host: `vault.${DOMAIN}`, method: "mtls", ip: "192.0.2.104", detail: 'reason="user is disabled"' }],
   [140, "warn", "sso", "login.failed", { host: `auth.${DOMAIN}`, method: "sso", ip: "192.0.2.104", detail: 'reason="wrong name or password"' }],
-  [215, "info", "caddy", "config.sync", { detail: "projects=7" }],
+  [215, "info", "caddy", "config.sync", { detail: "projects=9" }],
   [430, "info", "auth", "verify.allow", { actor: "backup-bot", host: `grafana.${DOMAIN}`, method: "token", ip: "192.0.2.15" }],
 ]
 
@@ -169,16 +255,25 @@ export type Server = {
   audit: AuditEntry[]
   events: LogEvent[]
   policy: LogPolicy
+  domains: StoredDomain[]
+  /** Names without a DNS record, and since when new ones are known. */
+  missing: Set<string>
+  fresh: Map<string, number>
+  servers: StoredServer[]
 }
 
 export function createServer(): Server {
   const server: Server = {
+    domains: DOMAINS(),
+    missing: new Set(MISSING_NAMES),
+    fresh: new Map(),
+    servers: SERVERS(),
     ca: [makeCA(1, 120, 3650)],
     sso: {
       enabled: true,
       state: "active",
       host: `auth.${DOMAIN}`,
-      cookie_domain: DOMAIN,
+      cookie_domain: `.${DOMAIN}`,
       session_ttl_sec: 604_800,
       portal_port: 3200,
       secret: randomHex(24),
@@ -193,7 +288,8 @@ export function createServer(): Server {
     projects: PROJECTS.map((project, i) => ({
       id: i + 1,
       name: "",
-      domain: "",
+      domains: [],
+      server: "",
       upstream: "",
       enabled: true,
       auth_mode: "protected",

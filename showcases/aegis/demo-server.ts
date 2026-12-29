@@ -1,17 +1,23 @@
 import type {
   AegisGroupDetail,
   AegisProject,
+  AegisServer,
   AegisUser,
+  DomainDetail,
+  DomainsResponse,
   LogPolicy,
   LogPolicyResponse,
   ProjectPatch,
+  ServersResponse,
   SSOConfig,
   StatusResponse,
+  UsedName,
 } from "@/lib/aegis-api"
 import {
   DOMAIN,
-  PANEL_DOMAIN,
+  SERVER_IP,
   type Server,
+  type StoredDomain,
   type StoredGroup,
   type StoredProject,
   VERSION,
@@ -32,6 +38,10 @@ import {
 const ACTOR = "admin"
 const ANSWER_MS = 80
 const PORTAL_ANSWERS_MS = 6000
+/** Until the name servers know a new record. */
+const DNS_KNOWN_MS = 8000
+/** Until somebody has run the command on the new server. */
+const SERVER_JOINS_MS = 12_000
 
 let server: Server | null = null
 const db = () => (server ??= createServer())
@@ -109,25 +119,28 @@ function groupView(group: StoredGroup): AegisGroupDetail {
     user_count: users.length,
     project_count: projects.length,
     users: users.map((u) => u.username),
-    projects: projects.map((p) => p.domain),
+    projects: projects.map((p) => p.name),
   }
 }
 
 /** The main lines of what the daemon writes for Caddy (`internal/caddy/render.go`). */
 function caddyfile(p: StoredProject): string {
+  if (p.domains.length === 0)
+    return `# Project: ${p.name}\n# It has no domain, so Caddy does not serve it.\n`
   const { sso } = db()
   const portal = p.sso_enabled && sso.enabled
   const strip = (indent: string) =>
     ["X-Forwarded-User", "X-Forwarded-Groups", "X-Auth-Method", "X-Proxy-Secret", "X-Aegis-*"].map(
       (header) => `${indent}request_header -${header}`
     )
+  const to = p.server ? `unix//run/aegis-tunnel/project-${p.id}.sock` : p.upstream
   const upstream = (indent: string) => [
-    `${indent}reverse_proxy ${p.upstream} {`,
+    `${indent}reverse_proxy ${to} {`,
     `${indent}    header_up -Aegis-Token`,
     `${indent}    header_up X-Proxy-Secret <project-proxy-secret>`,
     `${indent}}`,
   ]
-  const lines = [`# Project: ${p.name}`, `${p.domain} {`, "    import aegis_errors"]
+  const lines = [`# Project: ${p.name}`, `${[...p.domains].sort().join(", ")} {`, "    import aegis_errors"]
   lines.push("    header ?Strict-Transport-Security max-age=31536000")
   if (p.auth_mode === "public")
     return [...lines, ...strip("    "), "", ...upstream("    "), "}", ""].join("\n")
@@ -181,22 +194,24 @@ function projectView({ secret, ...project }: StoredProject, reveal = false): Aeg
     caddyfile_preview: caddyfile({ secret, ...project }),
     env: [
       `AUTH_MODE=${project.auth_mode === "public" ? "public" : "headers"}`,
-      `PROXY_SECRET=${reveal ? secret : `<hidden: aegis project env ${project.domain}>`}`,
+      `PROXY_SECRET=${reveal ? secret : `<hidden: aegis projects env ${project.name}>`}`,
     ],
-    loopback_warning: !/^(https?:\/\/)?(127\.|localhost|\[::1\])/.test(project.upstream),
+    new_domains: project.domains.filter((d) => stateOf(d).state === "new"),
+    loopback_warning: !project.server && !/^(https?:\/\/)?(127\.|localhost|\[::1\])/.test(project.upstream),
   }
 }
 
 function statusView(): StatusResponse {
   const { ca, sso, users, groups, projects, sessions, external } = db()
-  const panel = projects.find((p) => p.domain === PANEL_DOMAIN)
+  const panel = projects.find((p) => p.id === 1)
   return {
     version: VERSION,
     domain: DOMAIN,
     actor: ACTOR,
     caddy_reachable: true,
     caddy_sync: { state: "in_step" },
-    panel_domain: panel?.domain ?? "",
+    panel_project_id: panel?.id ?? 0,
+    panel_domain: panel?.domains[0] ?? "",
     panel_auth_mode: panel?.auth_mode ?? "",
     panel_group: panel?.groups.join(",") ?? "",
     sso: ssoView(sso),
@@ -232,11 +247,256 @@ function logsView(): LogPolicyResponse {
   }
 }
 
+/* ---------- Domains ---------- */
+
+function validDomain(name: string) {
+  if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(name))
+    throw new Refusal(400, `invalid domain "${name}"`)
+}
+const under = (host: string, domain: string) => host === domain || host.endsWith(`.${domain}`)
+const domainOf = (host: string) => db().domains.find(({ name }) => under(host, name))
+const canEdit = (d?: StoredDomain) => d?.dns === "cloudflare" && d.token?.state === "ok"
+const hint = (host: string) => `Make this DNS record: ${host}  A  ${SERVER_IP}`
+
+/** What becomes of names that came with a change. */
+function lookUp(names: string[]) {
+  for (const name of names)
+    if (canEdit(domainOf(name))) db().fresh.set(name, Date.now())
+    else db().missing.add(name)
+}
+
+function stateOf(host: string): Pick<UsedName, "state" | "detail"> {
+  const { fresh, missing } = db()
+  if (canEdit(domainOf(host))) {
+    if (Date.now() - (fresh.get(host) ?? 0) > DNS_KNOWN_MS) return { state: "ok" }
+    return {
+      state: "new",
+      detail:
+        "Its record is new. Caddy serves it as soon as Cloudflare's name servers know it, within a minute.",
+    }
+  }
+  return missing.has(host) ? { state: "missing", detail: hint(host) } : { state: "ok" }
+}
+
+function usedNames(): UsedName[] {
+  const { sso, projects } = db()
+  return [
+    ...(sso.state === "off" ? [] : [{ host: sso.host, project: "", ...stateOf(sso.host) }]),
+    ...projects.flatMap((p) =>
+      p.domains.map((host) => ({
+        host,
+        project: p.name,
+        ...(p.enabled ? stateOf(host) : { state: "off" as const }),
+      }))
+    ),
+  ]
+}
+
+const domainView = ({ name, primary, dns, token }: StoredDomain) => ({
+  name,
+  primary,
+  dns,
+  cloudflare: dns === "cloudflare" ? token : undefined,
+  hosts: usedNames().filter(({ host }) => under(host, name)),
+})
+
+function checkTokens(names: StoredDomain[]) {
+  for (const { token } of names) if (token) token.checked_at = now()
+}
+
+function domainsView({ query }: Pick<Request, "query">): DomainsResponse {
+  const { domains } = db()
+  if (query.get("check") === "1") checkTokens(domains)
+  return {
+    domains: domains.map(domainView),
+    other_hosts: usedNames().filter(({ host }) => !domainOf(host)),
+    server_ips: [SERVER_IP],
+  }
+}
+
+const findDomain = (name: string) => {
+  const domain = db().domains.find((d) => d.name === name)
+  if (!domain) throw new Refusal(404, `Domain ${name} not found.`)
+  return domain
+}
+
+function domainDetail({ name, query }: Request): DomainDetail {
+  const domain = findDomain(name)
+  if (query.get("check") === "1") checkTokens([domain])
+  const view = domainView(domain)
+  const made = canEdit(domain)
+    ? view.hosts
+        .filter(({ state }) => state !== "off")
+        .map(({ host }) => ({
+          type: "A",
+          name: host,
+          content: SERVER_IP,
+          proxied: false,
+          ttl: 60,
+          by_aegis: true,
+        }))
+    : []
+  return {
+    domain: view,
+    records:
+      domain.dns === "cloudflare"
+        ? [...domain.records, ...made].sort(
+            (a, b) => a.name.localeCompare(b.name) || a.type.localeCompare(b.type)
+          )
+        : [],
+    records_error: "",
+    server_ips: [SERVER_IP],
+  }
+}
+
+function setDomain({ name, body }: Request): DomainsResponse {
+  const { domains } = db()
+  const wanted = text(name).toLowerCase()
+  validDomain(wanted)
+  const known = domains.find((d) => d.name === wanted)
+  if (known && body.new)
+    throw new Refusal(409, `${wanted} is here already. Change its DNS instead.`)
+  for (const other of domains) {
+    if (other === known) continue
+    if (under(wanted, other.name))
+      throw new Refusal(
+        409,
+        `${wanted} already belongs to the domain ${other.name}. Projects can use it as it is.`
+      )
+    if (under(other.name, wanted))
+      throw new Refusal(
+        409,
+        `${wanted} contains ${other.name}, which is a domain here already. The two would share sign-in cookies.`
+      )
+  }
+  const dns = body.dns === "cloudflare" ? "cloudflare" : "manual"
+  const token = text(body.token)
+  if (dns === "cloudflare" && (body.token !== undefined || !known?.token)) {
+    if (!token || /\s/.test(token))
+      throw new Refusal(
+        400,
+        "Cloudflare needs an API token with the permission Zone / DNS / Edit for this domain."
+      )
+    // Nobody is asked. A short one stands for one that does not work.
+    if (token.length < 8)
+      throw new Refusal(
+        400,
+        "Cloudflare does not accept the token. It needs the permission Zone / DNS / Edit for this domain."
+      )
+  }
+  const domain: StoredDomain = known ?? { name: wanted, primary: false, dns, records: [] }
+  const could = canEdit(domain)
+  domain.dns = dns
+  if (dns === "manual") domain.token = undefined
+  else if (token)
+    domain.token = {
+      state: "ok",
+      zone: wanted,
+      expires_on: inDays(365),
+      checked_at: now(),
+    }
+  if (!known) domains.push(domain)
+  const names = usedNames().filter(({ host }) => under(host, wanted))
+  if (canEdit(domain) && !could)
+    for (const { host } of names) {
+      if (db().missing.delete(host)) db().fresh.set(host, Date.now())
+    }
+  record(known ? "domain.update" : "domain.add", "domain", wanted, { dns })
+  return domainsView({ query: new URLSearchParams() })
+}
+
+function removeDomain({ name }: Request) {
+  const domain = findDomain(name)
+  if (domain.primary)
+    throw new Refusal(409, `${name} is the primary domain, which always stays.`)
+  const used = db().projects.flatMap((p) =>
+    p.domains.filter((d) => under(d, name)).map((d) => `${d} (${p.name})`)
+  )
+  if (used.length > 0)
+    throw new Refusal(
+      409,
+      `Projects still use ${name}: ${used.join(", ")}. Take these off the projects first.`
+    )
+  db().domains = db().domains.filter((d) => d !== domain)
+  record("domain.remove", "domain", name)
+}
+
+/* ---------- Servers ---------- */
+
+function serversView(): ServersResponse {
+  const { servers, projects } = db()
+  return {
+    tunnel: { enabled: true, running: true, port: 51_821, endpoint: `${SERVER_IP}:51821`, error: "" },
+    servers: servers.map(
+      (server): AegisServer => ({
+        ...server,
+        last_seen: server.state === "connected" ? now() : server.last_seen,
+        projects: projects
+          .filter((p) => p.server === server.name)
+          .map(({ name, upstream }) => ({ name, upstream })),
+      })
+    ),
+  }
+}
+
+const findServer = (name: string) => {
+  const server = db().servers.find((s) => s.name === name)
+  if (!server) throw new Refusal(404, `Server ${name} not found.`)
+  return server
+}
+
+function joinCommand(name: string) {
+  const server = findServer(name)
+  const expires = hoursAgo(-1)
+  if (server.state !== "connected")
+    Object.assign(server, { state: "waiting", join_expires: expires })
+  // In the demo somebody runs it at once.
+  setTimeout(() => {
+    if (!db().servers.includes(server) || server.state === "connected") return
+    Object.assign(server, { state: "connected", version: VERSION, join_expires: undefined })
+    record("server.join", "server", name)
+    db().audit[0].actor = "Aegis"
+  }, SERVER_JOINS_MS)
+  return {
+    name,
+    expires,
+    command: `curl -fsSL https://github.com/noblephox/aegis/releases/latest/download/install-agent.sh | sudo bash -s -- aegis-join-made-up-by-the-demo-${randomHex(48)}`,
+  }
+}
+
+function addServer({ body }: Request) {
+  const name = text(body.name).toLowerCase()
+  if (!NAME.test(name))
+    throw new Refusal(
+      400,
+      `invalid server name "${text(body.name)}": use up to 63 small letters, digits, dots, dashes and underscores, and start with a letter or digit`
+    )
+  if (db().servers.some((s) => s.name === name))
+    throw new Refusal(409, `There is a server ${name} already.`)
+  db().servers.push({ name, state: "waiting", version: "" })
+  db().servers.sort((a, b) => a.name.localeCompare(b.name))
+  record("server.add", "server", name)
+  return joinCommand(name)
+}
+
+function removeServer({ name }: Request) {
+  const server = findServer(name)
+  const used = db().projects.filter((p) => p.server === name)
+  if (used.length > 0)
+    throw new Refusal(
+      409,
+      `Projects still run on ${name}: ${used.map((p) => p.name).join(", ")}. Move or remove them first.`
+    )
+  db().servers = db().servers.filter((s) => s !== server)
+  record("server.remove", "server", name)
+}
+
 /* ---------- Projects ---------- */
 
 const PROJECT_FIELDS: (keyof StoredProject)[] = [
   "name",
-  "domain",
+  "domains",
+  "server",
   "upstream",
   "enabled",
   "auth_mode",
@@ -251,7 +511,8 @@ const PROJECT_FIELDS: (keyof StoredProject)[] = [
 const NEW_PROJECT = (): StoredProject => ({
   id: 0,
   name: "",
-  domain: "",
+  domains: [],
+  server: "",
   upstream: "",
   enabled: true,
   auth_mode: "protected",
@@ -276,17 +537,28 @@ function mergeProject(base: StoredProject, patch: ProjectPatch): StoredProject {
     groups_match: "any",
   }
   next.name = text(next.name)
-  next.domain = text(next.domain).toLowerCase()
+  next.domains = [
+    ...new Set((next.domains ?? []).map((d) => text(d).toLowerCase()).filter(Boolean)),
+  ].sort()
+  next.server = text(next.server)
   next.upstream = text(next.upstream)
   next.note = text(next.note)
   next.groups = validGroups(next.groups)
   if (!next.name) throw new Refusal(400, "name must not be empty")
-  if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(next.domain))
-    throw new Refusal(400, `invalid domain "${next.domain}"`)
+  for (const domain of next.domains) {
+    validDomain(domain)
+    if (db().sso.state !== "off" && domain === db().sso.host)
+      throw new Refusal(400, `domain "${domain}" is reserved for the built-in SSO portal`)
+    if (!domainOf(domain))
+      throw new Refusal(
+        400,
+        `"${domain}" is under none of the domains here. Add its domain first: sudo aegis domains add <domain>`
+      )
+  }
+  if (next.server && !db().servers.some(({ name }) => name === next.server))
+    throw new Refusal(400, `there is no server "${next.server}"; see: aegis servers`)
   if (!/^(https?:\/\/)?[^\s/]+:\d{1,5}$/.test(next.upstream))
     throw new Refusal(400, `invalid upstream "${next.upstream}": use host:port`)
-  if (db().sso.state !== "off" && next.domain === db().sso.host)
-    throw new Refusal(400, `domain "${next.domain}" is reserved for the built-in SSO portal`)
   if (next.auth_mode === "public") {
     next.mtls_enabled = next.sso_enabled = next.token_enabled = false
     next.groups = []
@@ -296,21 +568,22 @@ function mergeProject(base: StoredProject, patch: ProjectPatch): StoredProject {
       400,
       "protected project must enable at least one auth method (mtls, sso, or token)"
     )
-  } else if (next.sso_enabled && !`.${next.domain}`.endsWith(`.${DOMAIN}`)) {
-    throw new Refusal(
-      400,
-      `SSO project domain "${next.domain}" must be under server domain "${DOMAIN}"`
-    )
   }
   return next
 }
 
-function refuseTaken({ id, name, domain }: StoredProject) {
+function refuseTaken({ id, name, domains }: StoredProject) {
   const others = db().projects.filter((p) => p.id !== id)
   if (others.some((p) => p.name.toLowerCase() === name.toLowerCase()))
     throw new Refusal(409, `another project is already called "${name}"; choose another name`)
-  if (others.some((p) => p.domain === domain))
-    throw new Refusal(409, `domain "${domain}" is already registered`)
+  for (const domain of domains) {
+    const owner = others.find((p) => p.domains.includes(domain))
+    if (owner)
+      throw new Refusal(
+        409,
+        `${domain} is already registered: it is a domain of the project "${owner.name}"`
+      )
+  }
 }
 
 const changedElsewhere = (kind: string) =>
@@ -448,9 +721,10 @@ function setSSO({ body }: Request) {
     )
   if (!`.${host}`.endsWith(`.${DOMAIN}`))
     throw new Refusal(400, `SSO host "${host}" must be under server domain "${DOMAIN}"`)
-  const used = db().projects.find((p) => p.domain === host)
+  const used = db().projects.find((p) => p.domains.includes(host))
   if (used) throw new Refusal(409, `host "${host}" is already used by project "${used.name}"`)
 
+  if (host !== sso.host) lookUp([host])
   sso.host = host
   sso.session_ttl_sec = Number(body.session_ttl_sec) || sso.session_ttl_sec
   sso.portal_port = Number(body.portal_port) || sso.portal_port
@@ -520,14 +794,20 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
     refuseTaken(project)
     addGroups(project.groups)
     projects.push(project)
-    record("project.create", "project", project.domain, {
+    lookUp(project.domains)
+    record("project.create", "project", project.name, {
       name: project.name,
+      domains: project.domains,
+      server: project.server,
       upstream: project.upstream,
       groups: project.groups,
     })
     return { project: projectView(project) }
   },
-  "POST /projects/preview": ({ body }) => projectView(mergeProject(NEW_PROJECT(), body)),
+  "POST /projects/preview": ({ body }) => {
+    const { id, ...draft } = body
+    return projectView({ ...mergeProject(NEW_PROJECT(), draft), id: Number(id) || 0 })
+  },
   "GET /projects/*": ({ name, query }) => ({
     project: projectView(findProject(name), query.get("reveal_secret") === "1"),
   }),
@@ -541,16 +821,30 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
     const changes = changesOf(project, next, PROJECT_FIELDS)
     if (changes) {
       addGroups(next.groups)
+      lookUp(next.domains.filter((d) => !project.domains.includes(d)))
       Object.assign(project, next, { version: project.version + 1, updated_at: now() })
-      record("project.update", "project", project.domain, changes)
+      record("project.update", "project", project.name, changes)
     }
     return { project: projectView(project) }
   },
   "DELETE /projects/*": ({ name }) => {
     const project = findProject(name)
     db().projects = db().projects.filter((p) => p !== project)
-    record("project.delete", "project", project.domain, { name: project.name })
+    record("project.delete", "project", project.name, { domains: project.domains })
   },
+
+  "GET /domains": domainsView,
+  "GET /domains/*": domainDetail,
+  "PUT /domains/*": setDomain,
+  "DELETE /domains/*": removeDomain,
+
+  "GET /servers": serversView,
+  "POST /servers": addServer,
+  "POST /servers/*/token": ({ name }) => {
+    record("server.token", "server", name)
+    return joinCommand(name)
+  },
+  "DELETE /servers/*": removeServer,
 
   "GET /users": () => ({ users: db().users.map(userView) }),
   "POST /users": ({ body }) => {
@@ -678,11 +972,17 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
   },
 
   "GET /audit": ({ query }) => {
-    const actor = query.get("actor")
+    const type = query.get("target_type")
+    const target = query.get("target_id")
     const before = Number(query.get("before")) || Infinity
     return {
       entries: page(
-        db().audit.filter((e) => e.id < before && (!actor || e.actor === actor)),
+        db().audit.filter(
+          (e) =>
+            e.id < before &&
+            (!type || e.target_type === type) &&
+            (!target || e.target_id === target)
+        ),
         query
       ),
     }

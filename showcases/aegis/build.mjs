@@ -68,6 +68,15 @@ export async function buildShowcase({ mount, stageDir, outDir }) {
       list: "PROJECT_IDS",
     })
   )
+  stage.write(`${PANEL}/domains/page.tsx`, page("Domains", "DomainsDemo"))
+  stage.write(`${PANEL}/servers/page.tsx`, page("Servers", "ServersDemo"))
+  stage.write(
+    `${PANEL}/domains/[name]/page.tsx`,
+    pageOf("Domain", "DomainDemo", "name", {
+      import: 'import { DOMAIN_PAGES } from "@/lib/demo-data"',
+      list: "DOMAIN_PAGES",
+    })
+  )
   stage.write(
     `${PANEL}/users/[username]/page.tsx`,
     pageOf("User", "UserDemo", "username", {
@@ -83,6 +92,15 @@ export async function buildShowcase({ mount, stageDir, outDir }) {
     stage.swap(rel, USER_LINK, "userHref($1)")
     addImport(stage, rel, 'import { userHref } from "@/lib/demo-data"')
   }
+  // The same for domains.
+  stage.swap(
+    "lib/names.ts",
+    /export const domainHref = \(name: string\) =>\s*`\/domains\/\$\{encodeURIComponent\(name\)\}`;/,
+    'export { domainHref } from "@/lib/demo-data";\nimport { domainHref } from "@/lib/demo-data";'
+  )
+  const reach = `${PANEL}/_components/project-reach.tsx`
+  stage.swap(reach, 'decodeURIComponent(href.slice("/domains/".length))', "domainIn(href)")
+  addImport(stage, reach, 'import { domainIn } from "@/lib/demo-data"')
   // `router.refresh()` asks the server for the page again; here the page itself reads again.
   for (const rel of stage.filesWith(`${PANEL}/_components/*.tsx`, "router.refresh()")) {
     stage.swap(rel, /router\.refresh\(\)/g, "readAgain()")
@@ -97,9 +115,9 @@ export async function buildShowcase({ mount, stageDir, outDir }) {
   )
   stage.swap(layout, 'METHOD_LABEL[method ?? ""] ?? "proxy"', '"Demo, nothing is saved"')
   stage.swap(
-    `${PANEL}/_components/overview-screen.tsx`,
+    `${PANEL}/_components/settings-ca-card.tsx`,
     'href="/api/ca/cert"',
-    'href={`data:application/x-pem-file,${encodeURIComponent(status.ca_keys[0]?.cert_pem ?? "")}`}'
+    'href={`data:application/x-pem-file,${encodeURIComponent(keys[0]?.cert_pem ?? "")}`}'
   )
 
   buildStatic(stage, outDir, { ALLOW_UNAUTHENTICATED_PROXY: "1" })
