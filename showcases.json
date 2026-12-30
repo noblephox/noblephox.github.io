@@ -25,7 +25,7 @@
       "title": "Vault",
       "description": "Zero-knowledge encrypted credentials and one-time codes",
       "repo": "noblephox/vault",
-      "ref": "v0.4.0",
+      "ref": "v0.4.1",
       "dir": "web",
       "mount": "/vault",
       "adapter": "showcases/vault/build.mjs"
