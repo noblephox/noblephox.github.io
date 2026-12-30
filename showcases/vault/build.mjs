@@ -43,5 +43,8 @@ export async function buildShowcase({ mount, stageDir, outDir }) {
     'subtitle="Demo with made-up entries. Nothing is saved: a reload starts over."'
   )
 
-  buildStatic(stage, outDir)
+  buildStatic(stage, outDir, {
+    AUTH_MODE: "headers",
+    ALLOW_UNAUTHENTICATED_PROXY: "1",
+  })
 }
