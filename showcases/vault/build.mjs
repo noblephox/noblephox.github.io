@@ -15,7 +15,10 @@ export async function buildShowcase({ mount, stageDir, outDir }) {
   const stage = new Stage("vault", stageDir)
   stage.copyIn(join(HERE, "demo-server.ts"), "lib/demo-server.ts")
   stage.copyIn(join(HERE, "demo-data.ts"), "lib/demo-data.ts")
-  makeStatic(stage, { mount })
+  makeStatic(stage, {
+    mount,
+    headers: { "X-Forwarded-User": "demo", "X-Auth-Method": "mtls" },
+  })
 
   // Any passphrase makes the same key.
   stage.swap(
