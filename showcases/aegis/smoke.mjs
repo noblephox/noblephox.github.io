@@ -4,7 +4,12 @@ export async function check({ page, open }) {
   await page.getByRole("heading", { name: "Overview", level: 1 }).waitFor()
   await open("/projects/")
   await page.getByText("grafana").first().waitFor()
+  // A project with rules for its paths, and the server's addresses.
+  await open("/projects/3/")
+  await page.getByText("Access by path").waitFor()
+  await page.getByRole("button", { name: "Move /admin/*", exact: true }).waitFor()
   await open("/domains/")
+  await page.getByText("This server's addresses").waitFor()
   await page.getByText("example.org").first().waitFor()
   await open("/domains/example.com/")
   await page.getByRole("heading", { name: "example.com", level: 1 }).waitFor()

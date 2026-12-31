@@ -1,4 +1,6 @@
 import type {
+  Addresses,
+  AegisDomain,
   AegisGroupDetail,
   AegisProject,
   AegisServer,
@@ -7,6 +9,7 @@ import type {
   DomainsResponse,
   LogPolicy,
   LogPolicyResponse,
+  PathRule,
   ProjectPatch,
   ServersResponse,
   SSOConfig,
@@ -113,7 +116,9 @@ const userView = (user: AegisUser): AegisUser => ({
 
 function groupView(group: StoredGroup): AegisGroupDetail {
   const users = db().users.filter((u) => u.groups.includes(group.name))
-  const projects = db().projects.filter((p) => p.groups.includes(group.name))
+  const projects = db().projects.filter((p) =>
+    [p.groups, ...p.rules.map((r) => r.groups)].some((names) => names.includes(group.name))
+  )
   return {
     ...group,
     user_count: users.length,
@@ -128,6 +133,10 @@ function caddyfile(p: StoredProject): string {
   if (p.domains.length === 0)
     return `# Project: ${p.name}\n# It has no domain, so Caddy does not serve it.\n`
   const { sso } = db()
+  // Open without sign-in: what is for anyone, but not what a rule above keeps for groups.
+  const open = p.rules.filter((r) => r.access === "anyone").map((r) => r.path)
+  const kept = p.rules.filter((r) => r.access === "groups").map((r) => r.path)
+  const all = p.rest_access === "anyone"
   const portal = p.sso_enabled && sso.enabled
   const strip = (indent: string) =>
     ["X-Forwarded-User", "X-Forwarded-Groups", "X-Auth-Method", "X-Proxy-Secret", "X-Aegis-*"].map(
@@ -146,7 +155,7 @@ function caddyfile(p: StoredProject): string {
     return [...lines, ...strip("    "), "", ...upstream("    "), "}", ""].join("\n")
 
   if (p.mtls_enabled) {
-    const optional = p.sso_enabled || p.token_enabled || p.public_paths.length > 0
+    const optional = p.sso_enabled || p.token_enabled || open.length > 0 || all
     lines.push(
       "    tls {",
       "        client_auth {",
@@ -165,9 +174,12 @@ function caddyfile(p: StoredProject): string {
       "    }",
       ""
     )
-  if (p.public_paths.length > 0)
+  if (open.length > 0 || all)
     lines.push(
-      `    @public_paths path ${[...p.public_paths].sort().join(" ")}`,
+      "    @public_paths {",
+      `        path ${all ? "*" : open.join(" ")}`,
+      ...(kept.length > 0 ? [`        not path ${kept.join(" ")}`] : []),
+      "    }",
       "    handle @public_paths {",
       ...upstream("        "),
       "    }",
@@ -255,8 +267,9 @@ function validDomain(name: string) {
 }
 const under = (host: string, domain: string) => host === domain || host.endsWith(`.${domain}`)
 const domainOf = (host: string) => db().domains.find(({ name }) => under(host, name))
-const canEdit = (d?: StoredDomain) => d?.dns === "cloudflare" && d.token?.state === "ok"
-const hint = (host: string) => `Make this DNS record: ${host}  A  ${SERVER_IP}`
+const canEdit = (d?: StoredDomain) =>
+  d?.dns === "cloudflare" && d.auto_dns && d.token?.state === "ok"
+const hint = (host: string) => `Make this DNS record: ${host}  A  ${serverIPs()[0] ?? SERVER_IP}`
 
 /** What becomes of names that came with a change. */
 function lookUp(names: string[]) {
@@ -292,16 +305,81 @@ function usedNames(): UsedName[] {
   ]
 }
 
-const domainView = ({ name, primary, dns, token }: StoredDomain) => ({
-  name,
-  primary,
-  dns,
-  cloudflare: dns === "cloudflare" ? token : undefined,
-  hosts: usedNames().filter(({ host }) => under(host, name)),
+/** Until the made-up Let's Encrypt has looked at the records. */
+const CERTIFIED_MS = 6000
+
+function certificateOf(d: StoredDomain): AegisDomain["certificate"] {
+  if (d.dns !== "cloudflare" || d.certificates !== "cloudflare") return null
+  return Date.now() - (d.certified ?? 0) > CERTIFIED_MS
+    ? { state: "ok", not_after: inDays(71) }
+    : { state: "waiting", detail: "Aegis is getting the certificate now." }
+}
+
+const domainView = (domain: StoredDomain): AegisDomain => ({
+  name: domain.name,
+  primary: domain.primary,
+  dns: domain.dns,
+  auto_dns: domain.auto_dns,
+  certificates: domain.certificates,
+  certificate: certificateOf(domain),
+  cloudflare: domain.dns === "cloudflare" ? domain.token : undefined,
+  hosts: usedNames().filter(({ host }) => under(host, domain.name)),
 })
 
 function checkTokens(names: StoredDomain[]) {
   for (const { token } of names) if (token) token.checked_at = now()
+}
+
+/* ---------- Addresses ---------- */
+
+const FOUND = { ipv4: SERVER_IP, ipv6: "" }
+const FAMILIES = ["ipv4", "ipv6"] as const
+
+function addressesView(): Addresses {
+  const view = (family: keyof Addresses) => {
+    const { mode, address } = db().addresses[family]
+    const used = mode === "set" ? address : mode === "auto" ? FOUND[family] : ""
+    const check = !used
+      ? { state: "unconfirmed" as const, detail: "" }
+      : used === FOUND[family]
+        ? { state: "here" as const, detail: "" }
+        : { state: "unconfirmed" as const, detail: "Nothing answered there. It may still be right." }
+    return { mode, address, found: FOUND[family], check }
+  }
+  return { ipv4: view("ipv4"), ipv6: view("ipv6") }
+}
+
+function serverIPs(): string[] {
+  const now = addressesView()
+  return FAMILIES.map((f) =>
+    now[f].mode === "set" ? now[f].address : now[f].mode === "auto" ? now[f].found : ""
+  ).filter(Boolean)
+}
+
+const addressWords = ({ mode, address }: { mode: string; address: string }) =>
+  mode === "set" ? address : mode === "off" ? "off" : "automatic"
+
+function setAddresses({ body }: Request): Addresses {
+  const before = db().addresses
+  const next = { ...before, ...(body as Partial<typeof before>) }
+  db().addresses = next
+  if (serverIPs().length === 0) {
+    db().addresses = before
+    throw new Refusal(
+      400,
+      next.ipv4.mode === "off" && next.ipv6.mode === "off"
+        ? "One address has to stay in use, or no name would lead here."
+        : `Aegis finds no ${next.ipv4.mode === "off" ? "IPv6" : "IPv4"} address here, so no name would lead to this server.`
+    )
+  }
+  const changes = Object.fromEntries(
+    FAMILIES.filter((f) => addressWords(before[f]) !== addressWords(next[f])).map((f) => [
+      f,
+      { from: addressWords(before[f]), to: addressWords(next[f]) },
+    ])
+  )
+  if (Object.keys(changes).length > 0) record("addresses.set", "addresses", "addresses", changes)
+  return addressesView()
 }
 
 function domainsView({ query }: Pick<Request, "query">): DomainsResponse {
@@ -310,7 +388,8 @@ function domainsView({ query }: Pick<Request, "query">): DomainsResponse {
   return {
     domains: domains.map(domainView),
     other_hosts: usedNames().filter(({ host }) => !domainOf(host)),
-    server_ips: [SERVER_IP],
+    server_ips: serverIPs(),
+    addresses: addressesView(),
   }
 }
 
@@ -327,14 +406,16 @@ function domainDetail({ name, query }: Request): DomainDetail {
   const made = canEdit(domain)
     ? view.hosts
         .filter(({ state }) => state !== "off")
-        .map(({ host }) => ({
-          type: "A",
-          name: host,
-          content: SERVER_IP,
-          proxied: false,
-          ttl: 60,
-          by_aegis: true,
-        }))
+        .flatMap(({ host }) =>
+          serverIPs().map((ip) => ({
+            type: ip.includes(":") ? "AAAA" : "A",
+            name: host,
+            content: ip,
+            proxied: false,
+            ttl: 60,
+            by_aegis: true,
+          }))
+        )
     : []
   return {
     domain: view,
@@ -345,7 +426,7 @@ function domainDetail({ name, query }: Request): DomainDetail {
           )
         : [],
     records_error: "",
-    server_ips: [SERVER_IP],
+    server_ips: serverIPs(),
   }
 }
 
@@ -354,6 +435,8 @@ function setDomain({ name, body }: Request): DomainsResponse {
   const wanted = text(name).toLowerCase()
   validDomain(wanted)
   const known = domains.find((d) => d.name === wanted)
+  if (!known && body.new === false)
+    throw new Refusal(404, `The domain ${wanted} is not here any more.`)
   if (known && body.new)
     throw new Refusal(409, `${wanted} is here already. Change its DNS instead.`)
   for (const other of domains) {
@@ -369,7 +452,8 @@ function setDomain({ name, body }: Request): DomainsResponse {
         `${wanted} contains ${other.name}, which is a domain here already. The two would share sign-in cookies.`
       )
   }
-  const dns = body.dns === "cloudflare" ? "cloudflare" : "manual"
+  const dns =
+    body.dns === undefined && known ? known.dns : body.dns === "cloudflare" ? "cloudflare" : "manual"
   const token = text(body.token)
   if (dns === "cloudflare" && (body.token !== undefined || !known?.token)) {
     if (!token || /\s/.test(token))
@@ -384,10 +468,26 @@ function setDomain({ name, body }: Request): DomainsResponse {
         "Cloudflare does not accept the token. It needs the permission Zone / DNS / Edit for this domain."
       )
   }
-  const domain: StoredDomain = known ?? { name: wanted, primary: false, dns, records: [] }
+  const domain: StoredDomain = known ?? {
+    name: wanted,
+    primary: false,
+    dns,
+    auto_dns: true,
+    certificates: "port80",
+    records: [],
+  }
   const could = canEdit(domain)
   domain.dns = dns
-  if (dns === "manual") domain.token = undefined
+  if (typeof body.auto_dns === "boolean") domain.auto_dns = body.auto_dns
+  if (body.certificates === "cloudflare" || body.certificates === "port80") {
+    if (body.certificates === "cloudflare" && domain.certificates !== "cloudflare")
+      domain.certified = Date.now()
+    domain.certificates = body.certificates
+  }
+  if (dns === "manual") {
+    domain.token = undefined
+    domain.certificates = "port80"
+  }
   else if (token)
     domain.token = {
       state: "ok",
@@ -401,7 +501,12 @@ function setDomain({ name, body }: Request): DomainsResponse {
     for (const { host } of names) {
       if (db().missing.delete(host)) db().fresh.set(host, Date.now())
     }
-  record(known ? "domain.update" : "domain.add", "domain", wanted, { dns })
+  record(known ? "domain.update" : "domain.add", "domain", wanted, {
+    dns,
+    ...(dns === "cloudflare"
+      ? { auto_dns: domain.auto_dns, certificates: domain.certificates }
+      : {}),
+  })
   return domainsView({ query: new URLSearchParams() })
 }
 
@@ -504,7 +609,8 @@ const PROJECT_FIELDS: (keyof StoredProject)[] = [
   "sso_enabled",
   "token_enabled",
   "groups",
-  "public_paths",
+  "rules",
+  "rest_access",
   "note",
 ]
 
@@ -521,13 +627,28 @@ const NEW_PROJECT = (): StoredProject => ({
   token_enabled: false,
   groups: [],
   groups_match: "any",
-  public_paths: [],
+  rules: [],
+  rest_access: "groups",
   note: "",
   version: 1,
   created_at: now(),
   updated_at: now(),
   secret: randomHex(24),
 })
+
+function validRules(raw: PathRule[]): PathRule[] {
+  const seen = new Set<string>()
+  return raw.map(({ path: typed, access, groups }) => {
+    const path = text(typed)
+    if (!/^\/\S*$/.test(path) || path === "/*")
+      throw new Refusal(400, `path "${path}" must start with / and name a part of the site`)
+    if (seen.has(path.toLowerCase())) throw new Refusal(400, `there are two rules for ${path}`)
+    seen.add(path.toLowerCase())
+    if (access === "groups" && path.replace(/\*$/, "").includes("*"))
+      throw new Refusal(400, `path "${path}": in a rule for groups, * can only be at the end`)
+    return { path, access, groups: access === "groups" ? validGroups(groups).sort() : [] }
+  })
+}
 
 function mergeProject(base: StoredProject, patch: ProjectPatch): StoredProject {
   const next: StoredProject = {
@@ -544,6 +665,7 @@ function mergeProject(base: StoredProject, patch: ProjectPatch): StoredProject {
   next.upstream = text(next.upstream)
   next.note = text(next.note)
   next.groups = validGroups(next.groups)
+  next.rules = validRules(next.rules ?? [])
   if (!next.name) throw new Refusal(400, "name must not be empty")
   for (const domain of next.domains) {
     validDomain(domain)
@@ -562,7 +684,8 @@ function mergeProject(base: StoredProject, patch: ProjectPatch): StoredProject {
   if (next.auth_mode === "public") {
     next.mtls_enabled = next.sso_enabled = next.token_enabled = false
     next.groups = []
-    next.public_paths = []
+    next.rules = []
+    next.rest_access = "groups"
   } else if (!next.mtls_enabled && !next.sso_enabled && !next.token_enabled) {
     throw new Refusal(
       400,
@@ -614,8 +737,19 @@ const findGroup = (name: string) => {
 function addGroups(names: string[]) {
   for (const name of names)
     if (!db().groups.some((g) => g.name === name))
-      db().groups.push({ name, description: "", created_at: now() })
+      db().groups.push({
+        name,
+        description: "",
+        created_at: now(),
+        default_users: false,
+        default_projects: false,
+      })
 }
+
+const defaultGroups = (of: "default_users" | "default_projects") =>
+  db()
+    .groups.filter((g) => g[of])
+    .map((g) => g.name)
 
 function touch(user: AegisUser) {
   user.version += 1
@@ -790,7 +924,7 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
   }),
   "POST /projects": ({ body }) => {
     const { projects } = db()
-    const project = { ...mergeProject(NEW_PROJECT(), body), id: nextId(projects) }
+    const project = { ...mergeProject({ ...NEW_PROJECT(), groups: defaultGroups("default_projects") }, body), id: nextId(projects) }
     refuseTaken(project)
     addGroups(project.groups)
     projects.push(project)
@@ -833,6 +967,9 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
     record("project.delete", "project", project.name, { domains: project.domains })
   },
 
+  "GET /addresses": addressesView,
+  "PUT /addresses": setAddresses,
+
   "GET /domains": domainsView,
   "GET /domains/*": domainDetail,
   "PUT /domains/*": setDomain,
@@ -856,7 +993,7 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
       id: nextId(users),
       username,
       enabled: body.enabled !== false,
-      groups: validGroups(body.groups),
+      groups: validGroups(body.groups ?? defaultGroups("default_users")),
       note: text(body.note),
       version: 1,
       mtls: null,
@@ -942,17 +1079,32 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
     const name = validName("group", body.name)
     if (db().groups.some((g) => g.name === name))
       throw new Refusal(409, `group "${name}" already exists`)
-    const group = { name, description: text(body.description), created_at: now() }
+    const group: StoredGroup = {
+      name,
+      description: text(body.description),
+      created_at: now(),
+      default_users: Boolean(body.default_users),
+      default_projects: Boolean(body.default_projects),
+    }
     db().groups.push(group)
-    record("group.create", "group", name, { description: group.description })
+    record("group.create", "group", name, {
+      description: group.description,
+      default_users: group.default_users,
+      default_projects: group.default_projects,
+    })
     return { group: groupView(group) }
   },
   "GET /groups/*": ({ name }) => ({ group: groupView(findGroup(name)) }),
   "PUT /groups/*": ({ name, body }) => {
     const group = findGroup(name)
-    const description = text(body.description)
-    const changes = changesOf(group, { ...group, description }, ["description"])
-    group.description = description
+    const next: StoredGroup = {
+      ...group,
+      description: body.description === undefined ? group.description : text(body.description),
+      default_users: Boolean(body.default_users ?? group.default_users),
+      default_projects: Boolean(body.default_projects ?? group.default_projects),
+    }
+    const changes = changesOf(group, next, ["description", "default_users", "default_projects"])
+    Object.assign(group, next)
     if (changes) record("group.update", "group", name, changes)
     return { group: groupView(group) }
   },
@@ -968,6 +1120,8 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
     db().groups = db().groups.filter((g) => g !== group)
     for (const row of [...db().users, ...db().projects])
       row.groups = row.groups.filter((g) => g !== name)
+    for (const rule of db().projects.flatMap((p) => p.rules))
+      rule.groups = rule.groups.filter((g) => g !== name)
     record("group.delete", "group", name, { force, users, projects })
   },
 

@@ -1,4 +1,6 @@
 import type {
+  Addresses,
+  AegisDomain,
   AegisGroup,
   AegisProject,
   AegisUser,
@@ -9,6 +11,7 @@ import type {
   ExternalSite,
   LogEvent,
   LogPolicy,
+  PathRule,
   SSOConfig,
   SSOSession,
 } from "@/lib/aegis-api"
@@ -123,15 +126,18 @@ export type StoredProject = Omit<
   AegisProject,
   "caddyfile_preview" | "env" | "loopback_warning"
 > & { secret: string }
-export type StoredGroup = Pick<AegisGroup, "name" | "description" | "created_at">
+export type StoredGroup = Omit<AegisGroup, "user_count" | "project_count">
+
+const anyone = (path: string): PathRule => ({ path, access: "anyone", groups: [] })
+const only = (path: string, ...groups: string[]): PathRule => ({ path, access: "groups", groups })
 
 const PROJECTS: Partial<StoredProject>[] = [
-  { name: "aegis-panel", domains: [PANEL_DOMAIN], upstream: "127.0.0.1:3100", mtls_enabled: true, sso_enabled: true, groups: ["sudo"], public_paths: ["/healthz"], note: "This panel" },
+  { name: "aegis-panel", domains: [PANEL_DOMAIN], upstream: "127.0.0.1:3100", mtls_enabled: true, sso_enabled: true, groups: ["sudo"], rules: [anyone("/healthz")], note: "This panel" },
   { name: "vault", domains: [`vault.${DOMAIN}`], upstream: "127.0.0.1:3000", mtls_enabled: true, groups: ["sudo", "ops"], note: "Passwords and one-time codes" },
-  { name: "grafana", domains: [`grafana.${DOMAIN}`], upstream: "127.0.0.1:3300", mtls_enabled: true, sso_enabled: true, token_enabled: true, groups: ["ops", "dev"], public_paths: ["/api/health"], note: "Metrics and alerts" },
+  { name: "grafana", domains: [`grafana.${DOMAIN}`], upstream: "127.0.0.1:3300", mtls_enabled: true, sso_enabled: true, token_enabled: true, groups: ["ops", "dev"], rules: [anyone("/api/health"), only("/admin/*", "ops")], note: "Metrics and alerts" },
   { name: "billing", domains: [`billing.${DOMAIN}`], upstream: "127.0.0.1:4200", mtls_enabled: true, groups: ["finance"], note: "Certificates only" },
-  { name: "wiki", domains: [`wiki.${DOMAIN}`, "wiki.example.org"], server: "nas", upstream: "127.0.0.1:8080", sso_enabled: true, groups: ["ops", "dev", "design", "support"], public_paths: ["/robots.txt"], note: "Handbook, on the NAS" },
-  { name: "ci", domains: [`ci.${DOMAIN}`], upstream: "127.0.0.1:8120", token_enabled: true, groups: [], public_paths: ["/webhooks/*"], note: "No group may use it yet" },
+  { name: "wiki", domains: [`wiki.${DOMAIN}`, "wiki.example.org"], server: "nas", upstream: "127.0.0.1:8080", sso_enabled: true, groups: ["ops", "dev", "design", "support"], rules: [anyone("/robots.txt")], note: "Handbook, on the NAS" },
+  { name: "ci", domains: [`ci.${DOMAIN}`], upstream: "127.0.0.1:8120", token_enabled: true, groups: [], rules: [anyone("/webhooks/*")], note: "No group may use it yet" },
   { name: "blog", domains: [`blog.${DOMAIN}`], upstream: "127.0.0.1:4321", auth_mode: "public", note: "Open to everybody" },
   { name: "status", domains: [`status.${DOMAIN}`], upstream: "127.0.0.1:4400", auth_mode: "public", enabled: false, note: "Paused" },
   { name: "photos", domains: [`photos.${DOMAIN}`], server: "nas", upstream: "192.168.1.20:2342", sso_enabled: true, groups: ["design", "ops"], note: "Runs on the NAS at home" },
@@ -145,6 +151,10 @@ export type StoredDomain = {
   name: string
   primary: boolean
   dns: "manual" | "cloudflare"
+  auto_dns: boolean
+  certificates: AegisDomain["certificates"]
+  /** When its certificate from Let's Encrypt is there. */
+  certified?: number
   token?: DomainToken
   /** What Cloudflare has besides the records that Aegis makes. */
   records: DnsRecord[]
@@ -162,6 +172,9 @@ const DOMAINS = (): StoredDomain[] => [
     name: DOMAIN,
     primary: true,
     dns: "cloudflare",
+    auto_dns: true,
+    certificates: "cloudflare",
+    certified: 0,
     token: { state: "ok", zone: DOMAIN, expires_on: inDays(212), checked_at: hoursAgo(0.05) },
     records: [
       dnsRecord(DOMAIN, "A", SERVER_IP, { ttl: 300 }),
@@ -174,11 +187,13 @@ const DOMAINS = (): StoredDomain[] => [
       dnsRecord(`docs.${DOMAIN}`, "A", SERVER_IP, { ttl: 300, comment: "In the server's own Caddyfile" }),
     ],
   },
-  { name: "example.org", primary: false, dns: "manual", records: [] },
+  { name: "example.org", primary: false, dns: "manual", auto_dns: true, certificates: "port80", records: [] },
   {
     name: "example.net",
     primary: false,
     dns: "cloudflare",
+    auto_dns: true,
+    certificates: "port80",
     token: {
       state: "readonly",
       detail: "The token can only read the records. Aegis needs the permission Zone / DNS / Edit.",
@@ -205,7 +220,9 @@ const SERVERS = (): StoredServer[] => [
   { name: "office", state: "waiting", version: "", join_expires: hoursAgo(-0.7) },
 ]
 
+export const EVERYONE = "everyone"
 const GROUPS: [name: string, description: string][] = [
+  [EVERYONE, "Added to new users and projects"],
   ["sudo", "May use this panel"],
   ["ops", "Servers and deployment"],
   ["dev", "Developers"],
@@ -245,6 +262,7 @@ const EVENTS: [minutes: number, LogEvent["level"], component: string, event: str
 ]
 
 export type Server = {
+  addresses: { [F in keyof Addresses]: Pick<Addresses[F], "mode" | "address"> }
   ca: CAKey[]
   sso: SSOConfig & { secret: string }
   groups: StoredGroup[]
@@ -264,6 +282,7 @@ export type Server = {
 
 export function createServer(): Server {
   const server: Server = {
+    addresses: { ipv4: { mode: "auto", address: "" }, ipv6: { mode: "auto", address: "" } },
     domains: DOMAINS(),
     missing: new Set(MISSING_NAMES),
     fresh: new Map(),
@@ -282,6 +301,8 @@ export function createServer(): Server {
       name,
       description,
       created_at: inDays(-118),
+      default_users: name === EVERYONE,
+      default_projects: name === EVERYONE,
     })),
     users: [],
     sessions: [],
@@ -298,7 +319,8 @@ export function createServer(): Server {
       token_enabled: false,
       groups: [],
       groups_match: "any",
-      public_paths: [],
+      rules: [],
+      rest_access: "groups",
       note: "",
       version: 1,
       created_at: inDays(-110 + i * 11),
@@ -340,7 +362,7 @@ export function createServer(): Server {
       id,
       username: person.name,
       enabled: !person.off,
-      groups: person.groups,
+      groups: person.groups.length ? [EVERYONE, ...person.groups] : [],
       note: person.note ?? "",
       version: 1,
       mtls:
