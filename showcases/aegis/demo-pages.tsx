@@ -294,8 +294,8 @@ export function AuditDemo() {
 
 export function SettingsDemo() {
   return (
-    <Loaded load={() => Promise.all([readStatus(), aegisApi.logsPolicyGet()])}>
-      {([{ status, operator }, logs]) => (
+    <Loaded load={() => Promise.all([readStatus(), aegisApi.logsPolicyGet(), aegisApi.addressesGet()])}>
+      {([{ status, operator }, logs, addresses]) => (
         <SettingsScreen
           domain={status.domain}
           method="mtls"
@@ -303,6 +303,7 @@ export function SettingsDemo() {
           caKeys={status.ca_keys}
           initialSSO={status.sso}
           initialLogs={logs}
+          initialAddresses={addresses}
         />
       )}
     </Loaded>

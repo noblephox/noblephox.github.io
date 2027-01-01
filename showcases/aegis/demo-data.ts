@@ -213,11 +213,13 @@ export type StoredServer = {
   version: string
   last_seen?: string
   join_expires?: string
+  /** Where its SSH server is; "" closes the way. */
+  ssh: string
 }
 
 const SERVERS = (): StoredServer[] => [
-  { name: "nas", state: "connected", version: VERSION, last_seen: hoursAgo(0) },
-  { name: "office", state: "waiting", version: "", join_expires: hoursAgo(-0.7) },
+  { name: "nas", state: "connected", version: VERSION, last_seen: hoursAgo(0), ssh: "127.0.0.1:22" },
+  { name: "office", state: "waiting", version: "", join_expires: hoursAgo(-0.7), ssh: "127.0.0.1:22" },
 ]
 
 export const EVERYONE = "everyone"

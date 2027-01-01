@@ -295,6 +295,7 @@ function usedNames(): UsedName[] {
   const { sso, projects } = db()
   return [
     ...(sso.state === "off" ? [] : [{ host: sso.host, project: "", ...stateOf(sso.host) }]),
+    { host: sshGate().host, project: "", ssh: true, ...stateOf(sshGate().host) },
     ...projects.flatMap((p) =>
       p.domains.map((host) => ({
         host,
@@ -528,10 +529,19 @@ function removeDomain({ name }: Request) {
 
 /* ---------- Servers ---------- */
 
+/** One port for SSH to all servers, at a name of the primary domain. */
+const sshGate = () => ({
+  enabled: true,
+  port: 2222,
+  host: `hub.${db().domains[0].name}`,
+  fingerprint: "SHA256:mAdE0uPbYtHeDeM0mAdE0uPbYtHeDeM0mAdE0uPbYtH",
+  error: "",
+})
+
 function serversView(): ServersResponse {
   const { servers, projects } = db()
   return {
-    tunnel: { enabled: true, running: true, port: 51_821, endpoint: `${SERVER_IP}:51821`, error: "" },
+    tunnel: { enabled: true, running: true, port: 51_821, endpoint: `${SERVER_IP}:51821`, error: "", ssh: sshGate() },
     servers: servers.map(
       (server): AegisServer => ({
         ...server,
@@ -578,10 +588,22 @@ function addServer({ body }: Request) {
     )
   if (db().servers.some((s) => s.name === name))
     throw new Refusal(409, `There is a server ${name} already.`)
-  db().servers.push({ name, state: "waiting", version: "" })
+  db().servers.push({ name, state: "waiting", version: "", ssh: "127.0.0.1:22" })
   db().servers.sort((a, b) => a.name.localeCompare(b.name))
   record("server.add", "server", name)
   return joinCommand(name)
+}
+
+function changeServer({ name, body }: Request) {
+  const server = findServer(name)
+  const ssh = text(body.ssh).trim()
+  if (ssh && !/^\S+:\d{1,5}$/.test(ssh))
+    throw new Refusal(400, `"${ssh}" is not an address with a port, like 127.0.0.1:22`)
+  if (ssh !== server.ssh) {
+    record("server.ssh", "server", name, { ssh: { from: server.ssh || "off", to: ssh || "off" } })
+    server.ssh = ssh
+  }
+  return serversView()
 }
 
 function removeServer({ name }: Request) {
@@ -981,6 +1003,7 @@ const ROUTES: Record<string, (request: Request) => unknown> = {
     record("server.token", "server", name)
     return joinCommand(name)
   },
+  "PATCH /servers/*": changeServer,
   "DELETE /servers/*": removeServer,
 
   "GET /users": () => ({ users: db().users.map(userView) }),
